@@ -3,6 +3,8 @@
  * background worker. The background is the single writer to storage and the
  * only place that calls OpenAI.
  */
+import type { ChatContext, ChatTurn } from './chat';
+import type { CodexReply } from './codex';
 import type { ReviewUndo, StudyLog } from './study';
 import type { TldrPage } from './tldr';
 import type { CardState, NewEntryInput, NewNoteInput, Note, Settings } from './types';
@@ -33,6 +35,7 @@ export type AppMessage =
   | { type: 'aiAsk'; question: string }
   | { type: 'aiListModels' }
   | { type: 'codexPing' }
+  | { type: 'chatSend'; turns: ChatTurn[]; model?: string; context?: ChatContext }
   | { type: 'tldrFetch'; term: string }
   | { type: 'importData'; notes: Note[]; cards: CardState[] };
 

@@ -4,6 +4,8 @@
  * saves, and watches.
  */
 import { storage } from 'wxt/utils/storage';
+import type { ChatSession, ChatUi } from './chat';
+import { DEFAULT_CHAT_UI } from './chat';
 import type { StudyLog } from './study';
 import type { CardState, Note, Settings } from './types';
 import { DEFAULT_SETTINGS, SCHEMA_VERSION } from './types';
@@ -54,8 +56,22 @@ export function watchCards(cb: (cards: CardState[]) => void): () => void {
   return cardsItem.watch((cards) => cb(cards ?? []));
 }
 
+/**
+ * Fill in fields absent from older stored settings (the item fallback only
+ * applies when the whole record is missing, not per-field). Keeps `chat`
+ * defined so the widget can read `settings.chat.enabled` safely.
+ */
+function normalizeSettings(s: Settings | null): Settings {
+  if (!s) return DEFAULT_SETTINGS;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...s,
+    chat: { ...DEFAULT_SETTINGS.chat, ...(s.chat ?? {}) },
+  };
+}
+
 export function watchSettings(cb: (settings: Settings) => void): () => void {
-  return settingsItem.watch((settings) => cb(settings ?? DEFAULT_SETTINGS));
+  return settingsItem.watch((settings) => cb(normalizeSettings(settings)));
 }
 
 export async function saveCards(cards: CardState[]): Promise<void> {
@@ -63,7 +79,7 @@ export async function saveCards(cards: CardState[]): Promise<void> {
 }
 
 export async function loadSettings(): Promise<Settings> {
-  return settingsItem.getValue();
+  return normalizeSettings(await settingsItem.getValue());
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
@@ -83,6 +99,37 @@ export async function saveStudyLog(log: StudyLog): Promise<void> {
 
 export function watchStudyLog(cb: (log: StudyLog) => void): () => void {
   return studyLogItem.watch((log) => cb(log ?? {}));
+}
+
+/**
+ * Codex chat widget state. Written directly by the content script (independent
+ * of the notes write-queue) and watched so every open tab stays in sync.
+ */
+const chatsItem = storage.defineItem<ChatSession[]>('local:chats', { fallback: [] });
+const chatUiItem = storage.defineItem<ChatUi>('local:chatUi', { fallback: DEFAULT_CHAT_UI });
+
+export async function loadChats(): Promise<ChatSession[]> {
+  return chatsItem.getValue();
+}
+
+export async function saveChats(chats: ChatSession[]): Promise<void> {
+  await chatsItem.setValue(chats);
+}
+
+export function watchChats(cb: (chats: ChatSession[]) => void): () => void {
+  return chatsItem.watch((chats) => cb(chats ?? []));
+}
+
+export async function loadChatUi(): Promise<ChatUi> {
+  return { ...DEFAULT_CHAT_UI, ...(await chatUiItem.getValue()) };
+}
+
+export async function saveChatUi(ui: ChatUi): Promise<void> {
+  await chatUiItem.setValue(ui);
+}
+
+export function watchChatUi(cb: (ui: ChatUi) => void): () => void {
+  return chatUiItem.watch((ui) => cb({ ...DEFAULT_CHAT_UI, ...(ui ?? {}) }));
 }
 
 /**

@@ -46,17 +46,27 @@ export interface CardState {
  */
 export type AuthMode = 'apikey' | 'codex';
 
+/** On-page Codex chat widget prefs. */
+export interface ChatSettings {
+  /** Master switch for the bottom-right chat bubble. */
+  enabled: boolean;
+  /** Hostnames where the bubble is suppressed ("hide on this site"). */
+  hiddenHosts: string[];
+}
+
 export interface Settings {
   authMode: AuthMode;
   openaiKey: string;
   /** Shared by both modes: OpenAI model id, or `codex -m` value (blank = codex default). */
   model: string;
+  chat: ChatSettings;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   authMode: 'apikey',
   openaiKey: '',
   model: 'gpt-5.4-mini',
+  chat: { enabled: true, hiddenHosts: [] },
 };
 
 export const SCHEMA_VERSION = 1;
