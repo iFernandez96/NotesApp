@@ -49,7 +49,10 @@ export interface ChatUi {
 
 export const DEFAULT_CHAT_UI: ChatUi = { activeId: null, minimized: true, pos: null, size: null };
 
-export const PANEL_MIN_SIZE = { width: 300, height: 360 };
+// Below this, the header's icon buttons + input row start wrapping/clipping
+// (checked against .head's padding/gaps and .inputrow's fixed send button
+// in chat.content/style.css) — still comfortably usable, just compact.
+export const PANEL_MIN_SIZE = { width: 240, height: 280 };
 
 /** Clamp a persisted/dragged size to sane bounds and the live viewport. */
 export function clampPanelSize(

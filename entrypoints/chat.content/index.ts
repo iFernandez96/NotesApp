@@ -1149,11 +1149,15 @@ class Widget {
         window.innerHeight,
         MARGIN,
       );
-      this.panel.style.width = `${size.width}px`;
-      this.panel.style.height = `${size.height}px`;
+      // Update in-memory (not persisted yet — that's onUp's job) BEFORE
+      // calling place(): place() calls applySize(), which sets the panel's
+      // width/height from this.ui.size — if we set the style directly here
+      // instead, place()'s applySize() would immediately overwrite it back
+      // to the last-persisted (stale) size, undoing every resize frame.
+      this.ui = { ...this.ui, size };
       // The anchored corner (not the handle's corner) must stay fixed on
-      // screen — place() already computes wrap's x/y from the anchor using
-      // the panel's current size, so re-running it after every size change
+      // screen — place() computes wrap's x/y from the anchor using the
+      // panel's current size, so calling it after every size change
       // achieves exactly that "grow outward from the anchor" behavior.
       this.place();
     };
