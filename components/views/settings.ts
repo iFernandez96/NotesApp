@@ -18,6 +18,11 @@ export function renderSettings(root: HTMLElement, store: Store): void {
   ) as HTMLSelectElement;
   authSelect.value = settings.authMode;
 
+  const chatEnabled = h('input', {
+    type: 'checkbox',
+    checked: settings.chat.enabled,
+  }) as HTMLInputElement;
+
   const key = h('input', {
     type: 'password',
     className: 'mono',
@@ -203,6 +208,9 @@ export function renderSettings(root: HTMLElement, store: Store): void {
                   authMode: authSelect.value === 'codex' ? 'codex' : 'apikey',
                   openaiKey: key.value.trim(),
                   model: model.value.trim() || DEFAULT_SETTINGS.model,
+                  chat: chatEnabled
+                    ? { ...store.state.settings.chat, enabled: chatEnabled.checked }
+                    : store.state.settings.chat,
                 });
               } catch (err) {
                 toast(err instanceof Error ? err.message : 'Could not save settings', 'err');
@@ -214,6 +222,19 @@ export function renderSettings(root: HTMLElement, store: Store): void {
           'Save settings',
         ),
       ),
+      h('div', { className: 'seclabel' }, 'Chat widget'),
+      h(
+        'label',
+        { className: 'field', style: 'flex-direction:row; align-items:center; gap:8px;' },
+        chatEnabled,
+        h('span', {}, 'Show the Codex chat bubble on web pages'),
+      ),
+      h(
+        'span',
+        { className: 'hint' },
+        'A draggable chat window, bottom-right of every page, that talks to your local Codex CLI (ChatGPT subscription). Needs Codex set up as above. Save to apply.',
+      ),
+      ...chatHiddenHostsSection(store),
       h('div', { className: 'seclabel' }, 'Data'),
       h(
         'div',
@@ -245,6 +266,54 @@ export function renderSettings(root: HTMLElement, store: Store): void {
   if (settings.authMode === 'apikey' && settings.openaiKey) {
     void store.aiListModels().then(fillModelList).catch(() => {});
   }
+}
+
+/** Sites where the chat bubble is suppressed (added via "hide on this site"). */
+function chatHiddenHostsSection(store: Store): (HTMLElement | null)[] {
+  const hosts = store.state.settings.chat.hiddenHosts;
+  if (hosts.length === 0) return [null];
+
+  const list = h('div', { className: 'btnrow', style: 'flex-wrap:wrap; align-items:center;' });
+  const paint = () => {
+    const current = store.state.settings.chat.hiddenHosts;
+    if (current.length === 0) {
+      list.replaceChildren(h('span', { className: 'hint' }, 'No sites hidden.'));
+      return;
+    }
+    list.replaceChildren(
+      h('span', { className: 'hint' }, 'Hidden on:'),
+      ...current.map((host) =>
+        h(
+          'button',
+          {
+            className: 'minitag',
+            title: `Show the bubble on ${host} again`,
+            onclick: async () => {
+              const next = {
+                ...store.state.settings,
+                chat: {
+                  ...store.state.settings.chat,
+                  hiddenHosts: store.state.settings.chat.hiddenHosts.filter((x) => x !== host),
+                },
+              };
+              try {
+                await store.saveSettings(next);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : 'Could not update', 'err');
+                return;
+              }
+              paint();
+              toast(`Bubble re-enabled on ${host}`);
+            },
+          },
+          `${host} ✕`,
+        ),
+      ),
+    );
+  };
+  paint();
+
+  return [list];
 }
 
 /** Tag housekeeping: rename "net" to "networking" everywhere at once. */

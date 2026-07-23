@@ -18,6 +18,7 @@ You get the app in three places: a toolbar popup, a docked sidebar, and a full-p
 - Flashcards with 3-box Leitner scheduling: missed cards reset to box 1 and come back later in the same session, box 2 is due after 2 days, box 3 after 7. Undo a fat-fingered grade with `u`, suspend junk cards with `s`, and repeatedly missed cards surface as "trouble cards" on the study hub
 - Type-it mode: see the description, type the command, get a strict token diff. Recognition is not recall
 - AI explain, auto-fill, and ask, using either your own OpenAI key or the Codex CLI on your machine (your ChatGPT subscription, no per-token billing)
+- A draggable **Codex chat widget** docked bottom-right of every page: multiple saved conversations, slash commands, your page shared as context, and a usage readout — all on your ChatGPT subscription
 
 ## Dev setup
 
@@ -110,6 +111,17 @@ Notes:
 - The optional **Model** field maps to `codex -m`; leave it blank to use your account's default model.
 - Everything stays on your machine: the extension talks to the local host, the host talks to `codex`. Nothing passes through any server of mine.
 - Requires Node and `codex` on your `PATH`. Linux and macOS are supported by the installer (Windows registers native hosts via the registry — see the Codex docs).
+
+## Codex chat widget
+
+Once Codex is set up (above), a draggable chat bubble sits in the bottom-right corner of every page. Click it to open a chat panel that talks to your local `codex` — covered by your ChatGPT subscription, not per-token billing. It goes through the same native-messaging bridge, so nothing runs in the background between messages.
+
+- **Drag it anywhere.** Grab the bubble (or the panel header) and move it; while dragging, a grid appears and a dashed outline shows where it will snap. Its position is remembered.
+- **Multiple saved chats.** The `⋯` menu switches, renames, deletes, and starts chats. Everything persists across page loads and browser restarts, and stays in sync across tabs.
+- **Your page is context.** The current page title and URL are sent with your messages. Right-click any highlighted text → **Ask Codex about "…"** drops it into the chat.
+- **Slash commands** (type `/help` to list): `/new`, `/clear`, `/model [name]`, `/rename`, `/delete`, `/status`, `/compact`, `/help`.
+- **Usage readout.** A row of chips shows context-window use and your 5-hour / weekly rate-limit usage — best-effort: it displays whatever your installed `codex` reports, and quietly omits anything it doesn't.
+- **Hiding it.** Use the panel menu's **Hide on this site**, or turn the bubble off everywhere in **Settings → Chat widget**. Re-enable a site from the hidden-sites list in Settings.
 
 ## Where your data lives
 

@@ -12,8 +12,10 @@
  * no-approvals posture (pure text Q&A, no filesystem writes, no repo needed) so
  * answers ride the user's ChatGPT subscription. Register it with install.mjs.
  *
- * Request : { "prompt": string, "model"?: string }
- * Response: { "ok": true, "text": string } | { "ok": false, "error": string }
+ * Request : { "prompt": string, "model"?: string, "json"?: boolean }
+ * Response: { "ok": true, "text": string }        (plain mode)
+ *         | { "ok": true, "raw": string }         (json mode: codex exec --json stream)
+ *         | { "ok": false, "error": string }
  */
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -49,10 +51,11 @@ function send(obj) {
 }
 
 /** Run `codex exec` with the prompt on stdin; resolve with the final stdout text. */
-function runCodex(prompt, model) {
+function runCodex(prompt, model, json) {
   return new Promise((resolve) => {
     const args = [
       'exec',
+      ...(json ? ['--json'] : []), // json mode: emit the structured event stream
       '-', // read the prompt from stdin
       '--skip-git-repo-check', // don't require a git repo
       '-C',
@@ -88,7 +91,9 @@ function runCodex(prompt, model) {
     child.on('close', (code) => {
       const text = out.trim();
       if (code === 0 && text) {
-        resolve({ ok: true, text });
+        // json mode returns the raw JSONL stream for the extension to parse;
+        // plain mode returns just the final answer text.
+        resolve(json ? { ok: true, raw: out } : { ok: true, text });
       } else {
         const detail = errOut.trim() || `codex exited with code ${code}`;
         resolve({ ok: false, error: detail });
@@ -105,7 +110,7 @@ readFrames(process.stdin, async (msg) => {
     return;
   }
   const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : undefined;
-  send(await runCodex(msg.prompt, model));
+  send(await runCodex(msg.prompt, model, msg.json === true));
 });
 
 // When the browser closes the port, stdin ends — exit so nothing lingers.
