@@ -1,0 +1,10 @@
+# Dependencies
+node_modules/
+
+# WXT build output and generated types
+.output/
+.wxt/
+
+# Logs and OS cruft
+*.log
+.DS_Store

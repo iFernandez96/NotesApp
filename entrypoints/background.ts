@@ -1,0 +1,288 @@
+import { askQuestion, autofillTerm, explainSelection, listModels } from '@/lib/ai';
+import { mergeCards, mergeNotes } from '@/lib/backup';
+import type { AllData, AppMessage, OverlayMessage, Result } from '@/lib/messages';
+import { appendEntry, createEntry, createNote, renameTag } from '@/lib/notes';
+import { parseTldr } from '@/lib/tldr';
+import type { Note } from '@/lib/types';
+import {
+  deleteNote,
+  loadCards,
+  loadNotes,
+  loadSettings,
+  loadStudyLog,
+  saveCards,
+  saveNotes,
+  saveSettings,
+  saveStudyLog,
+  upsertNote,
+} from '@/lib/storage';
+import {
+  applyUndo,
+  buildDeck,
+  bumpLog,
+  dueCount,
+  pruneStates,
+  review,
+  toggleSuspend,
+  unsuspendAll,
+} from '@/lib/study';
+
+export default defineBackground(() => {
+  browser.runtime.onInstalled.addListener((details) => {
+    browser.contextMenus.create({
+      id: 'linux-notes-capture',
+      title: 'Add to Linux Notes',
+      contexts: ['selection'],
+    });
+    void updateBadge();
+    // One-time hello on a fresh install (not on updates/reloads)
+    if (details.reason === 'install') {
+      void browser.tabs.create({ url: browser.runtime.getURL('/app.html#welcome') });
+    }
+  });
+
+  // Due-card count on the toolbar icon. Refreshed on every write and hourly
+  // (cards become due as time passes, even with the worker asleep).
+  browser.alarms.create('due-badge', { periodInMinutes: 60 });
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === 'due-badge') void updateBadge();
+  });
+  void updateBadge();
+
+  browser.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === 'linux-notes-capture' && tab?.id != null) {
+      void openOverlay(tab, info.selectionText ?? '');
+    }
+  });
+
+  browser.commands.onCommand.addListener(async (command) => {
+    if (command !== 'capture-note') return;
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id != null) void openOverlay(tab, '');
+  });
+
+  browser.runtime.onMessage.addListener((message: AppMessage, _sender, sendResponse) => {
+    dispatch(message)
+      .then((data) => sendResponse({ ok: true, data } satisfies Result<unknown>))
+      .catch((err: unknown) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        } satisfies Result<never>),
+      );
+    return true; // async response
+  });
+});
+
+async function openOverlay(tab: { id?: number; url?: string; title?: string }, selection: string) {
+  const message: OverlayMessage = { type: 'toggleOverlay', selection };
+  try {
+    await browser.tabs.sendMessage(tab.id!, message);
+  } catch {
+    // Content script not present (browser page, PDF, tab open since install).
+    // Fall back to the full app, carrying the selection and source along.
+    const params = new URLSearchParams();
+    if (selection) params.set('sel', selection);
+    if (tab.url && /^https?:/.test(tab.url)) {
+      params.set('url', tab.url);
+      if (tab.title) params.set('title', tab.title);
+    }
+    const suffix = params.size > 0 ? `#capture?${params.toString()}` : '';
+    await browser.tabs.create({ url: browser.runtime.getURL(`/app.html${suffix}`) });
+  }
+}
+
+const WRITE_TYPES = new Set<AppMessage['type']>([
+  'createNote',
+  'appendEntry',
+  'updateNote',
+  'patchNote',
+  'deleteNote',
+  'deleteEntry',
+  'reviewCard',
+  'undoReview',
+  'suspendCard',
+  'unsuspendAll',
+  'renameTag',
+  'saveSettings',
+  'importData',
+]);
+
+/**
+ * Storage mutations are read-modify-write, so concurrent messages could
+ * clobber each other. Chain all writes on one promise; reads and AI calls
+ * stay concurrent.
+ */
+let writeChain: Promise<unknown> = Promise.resolve();
+
+function dispatch(message: AppMessage): Promise<unknown> {
+  if (!WRITE_TYPES.has(message.type)) return handle(message);
+  const run = writeChain.then(
+    () => handle(message),
+    () => handle(message),
+  );
+  writeChain = run.catch(() => {});
+  run.then(() => updateBadge()).catch(() => {});
+  return run;
+}
+
+const TLDR_BASE = 'https://raw.githubusercontent.com/tldr-pages/tldr/main/pages';
+
+/** Fetch and parse a tldr page: common first, then the linux platform dir. */
+async function fetchTldr(term: string) {
+  const cmd = term.trim().toLowerCase().split(/\s+/)[0].replace(/[^a-z0-9._+-]/g, '');
+  if (!cmd) throw new Error('Type a command first');
+  for (const platform of ['common', 'linux']) {
+    const res = await fetch(`${TLDR_BASE}/${platform}/${cmd}.md`);
+    if (res.ok) {
+      const page = parseTldr(await res.text());
+      if (page.entries.length > 0 || page.definition) return page;
+    }
+  }
+  throw new Error(`No tldr page for "${cmd}"`);
+}
+
+/** Show how many flashcards are due on the toolbar icon. Empty when caught up. */
+async function updateBadge(): Promise<void> {
+  try {
+    const [notes, cards] = await Promise.all([loadNotes(), loadCards()]);
+    const due = dueCount(buildDeck(notes), cards, Date.now());
+    // MV3 Chrome exposes `action`, MV2 Firefox `browserAction`
+    const action = browser.action ?? browser.browserAction;
+    await action.setBadgeText({ text: due > 0 ? String(due) : '' });
+    await action.setBadgeBackgroundColor({ color: '#e8a75d' });
+    // Not available everywhere (Chrome 110+, Firefox); default is fine without it
+    if (action.setBadgeTextColor) await action.setBadgeTextColor({ color: '#131519' });
+  } catch {
+    // Badge is decoration; never let it break message handling
+  }
+}
+
+/** Prune orphaned card states, swallowing any storage error (best-effort). */
+async function pruneCardsQuietly(notes: Note[]): Promise<void> {
+  try {
+    await saveCards(pruneStates(await loadCards(), buildDeck(notes)));
+  } catch {
+    // Orphaned states are inert and re-pruned on the next delete/import.
+  }
+}
+
+async function handle(message: AppMessage): Promise<unknown> {
+  switch (message.type) {
+    case 'getAll': {
+      const [notes, cards, settings, studyLog] = await Promise.all([
+        loadNotes(),
+        loadCards(),
+        loadSettings(),
+        loadStudyLog(),
+      ]);
+      return { notes, cards, settings, studyLog } satisfies AllData;
+    }
+    case 'createNote': {
+      const now = Date.now();
+      let note = createNote(message.input, now, crypto.randomUUID());
+      if (!note.term) throw new Error('Term is required');
+      // Seed entries (tldr import) land with the note in one write
+      for (const input of message.input.entries ?? []) {
+        note = appendEntry(note, createEntry(input, now, crypto.randomUUID()), now);
+      }
+      return upsertNote(note);
+    }
+    case 'appendEntry': {
+      const notes = await loadNotes();
+      const target = notes.find((n) => n.id === message.noteId);
+      if (!target) throw new Error('Note not found');
+      const entry = createEntry(message.input, Date.now(), crypto.randomUUID());
+      if (!entry.title) throw new Error('Entry title is required');
+      return upsertNote(appendEntry(target, entry, Date.now()));
+    }
+    case 'updateNote': {
+      // Merge against the CURRENT persisted note so a concurrent append from
+      // another surface survives, without resurrecting anything: iterate the
+      // current entries (source of truth for existence), applying this caller's
+      // edited version where the payload still has that id. Payload-only ids
+      // (e.g. an entry deleted elsewhere) are dropped, not restored.
+      const cur = (await loadNotes()).find((n) => n.id === message.note.id);
+      if (!cur) throw new Error('Note no longer exists'); // don't recreate a deleted note
+      const edited = new Map(message.note.entries.map((e) => [e.id, e]));
+      const entries = cur.entries.map((e) => edited.get(e.id) ?? e);
+      return upsertNote({ ...message.note, entries, updatedAt: message.note.updatedAt || Date.now() });
+    }
+    case 'patchNote': {
+      // Single-scalar read-modify-write inside the serialized queue, so a rapid
+      // pin+sort (or a cross-surface toggle) can't clobber each other's field.
+      const cur = (await loadNotes()).find((n) => n.id === message.id);
+      if (!cur) throw new Error('Note no longer exists');
+      return upsertNote({ ...cur, ...message.patch, updatedAt: Date.now() });
+    }
+    case 'deleteNote': {
+      const notes = await deleteNote(message.id);
+      // Card pruning is best-effort hygiene: the note deletion is already
+      // durable, and orphaned card states are inert (decks are built from notes)
+      // and get re-pruned on the next delete/import. Don't fail the whole op —
+      // that would trigger an optimistic-rollback phantom in the UI.
+      await pruneCardsQuietly(notes);
+      return notes;
+    }
+    case 'deleteEntry': {
+      const notes = await loadNotes();
+      const target = notes.find((n) => n.id === message.noteId);
+      if (!target) throw new Error('Note not found');
+      const next = {
+        ...target,
+        entries: target.entries.filter((e) => e.id !== message.entryId),
+        updatedAt: Date.now(),
+      };
+      const all = await upsertNote(next);
+      await pruneCardsQuietly(all);
+      return all;
+    }
+    case 'reviewCard': {
+      const now = Date.now();
+      const cards = review(await loadCards(), message.refId, message.gotIt, now);
+      await saveCards(cards);
+      await saveStudyLog(bumpLog(await loadStudyLog(), now));
+      return cards;
+    }
+    case 'undoReview': {
+      const cards = applyUndo(await loadCards(), message.undo);
+      await saveCards(cards);
+      return cards;
+    }
+    case 'suspendCard': {
+      const cards = toggleSuspend(await loadCards(), message.refId);
+      await saveCards(cards);
+      return cards;
+    }
+    case 'unsuspendAll': {
+      const cards = unsuspendAll(await loadCards());
+      await saveCards(cards);
+      return cards;
+    }
+    case 'renameTag': {
+      const notes = renameTag(await loadNotes(), message.from, message.to);
+      await saveNotes(notes);
+      return notes;
+    }
+    case 'tldrFetch':
+      return fetchTldr(message.term);
+    case 'saveSettings':
+      await saveSettings(message.settings);
+      return null;
+    case 'aiExplain':
+      return explainSelection(await loadSettings(), message.text, message.pageTitle);
+    case 'aiAutofill':
+      return autofillTerm(await loadSettings(), message.term);
+    case 'aiAsk':
+      return askQuestion(await loadSettings(), message.question);
+    case 'aiListModels':
+      return listModels(await loadSettings());
+    case 'importData': {
+      const notes = mergeNotes(await loadNotes(), message.notes);
+      const cards = pruneStates(mergeCards(await loadCards(), message.cards), buildDeck(notes));
+      await saveNotes(notes);
+      await saveCards(cards);
+      return { notes, cards };
+    }
+  }
+}

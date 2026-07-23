@@ -1,0 +1,229 @@
+import { h, inField, timeAgo, toast, viewKeys } from '@/components/dom';
+import type { Store } from '@/components/store';
+import { parseBackup, serializeBackup } from '@/lib/backup';
+import { allTags } from '@/lib/notes';
+import { loadLastExport, saveLastExport } from '@/lib/storage';
+import { DEFAULT_SETTINGS } from '@/lib/types';
+
+const STALE_AFTER = 14 * 24 * 60 * 60 * 1000;
+
+export function renderSettings(root: HTMLElement, store: Store): void {
+  const { settings } = store.state;
+
+  const key = h('input', {
+    type: 'password',
+    className: 'mono',
+    value: settings.openaiKey,
+    placeholder: 'sk-…',
+    autocomplete: 'off',
+  }) as HTMLInputElement;
+
+  const modelList = h('datalist', { id: 'model-options' }) as HTMLDataListElement;
+  const model = h('input', {
+    className: 'mono',
+    value: settings.model,
+    placeholder: DEFAULT_SETTINGS.model,
+    list: 'model-options',
+    style: 'flex:1; min-width:0;',
+  }) as HTMLInputElement;
+
+  const fillModelList = (ids: string[]) => {
+    modelList.replaceChildren(...ids.map((id) => h('option', { value: id })));
+  };
+
+  const loadModels = h(
+    'button',
+    {
+      className: 'btn ghost',
+      onclick: async () => {
+        const btn = loadModels as HTMLButtonElement;
+        // Same busy-spinner language as every other async button in the app
+        btn.classList.add('busy');
+        try {
+          const ids = await store.aiListModels();
+          fillModelList(ids);
+          model.focus();
+          toast(`${ids.length} models available`);
+        } catch (err) {
+          toast(err instanceof Error ? err.message : 'Could not load models', 'err');
+        } finally {
+          btn.classList.remove('busy');
+        }
+      },
+    },
+    'Load models',
+  ) as HTMLButtonElement;
+
+  /* ---------- backup ---------- */
+
+  const lastExportLine = h('span', { className: 'hint' }) as HTMLSpanElement;
+  const paintLastExport = (ts: number) => {
+    const hasData = store.state.notes.length > 0;
+    const stale = hasData && (ts === 0 || Date.now() - ts > STALE_AFTER);
+    lastExportLine.textContent = ts === 0 ? 'Last export: never' : `Last export: ${timeAgo(ts)}`;
+    lastExportLine.classList.toggle('stale', stale);
+  };
+  void loadLastExport().then(paintLastExport);
+
+  const exportBackup = () => {
+    const json = serializeBackup(store.state.notes, store.state.cards, Date.now());
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    const a = h('a', {
+      href: url,
+      download: `linux-notes-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    }) as HTMLAnchorElement;
+    a.click();
+    URL.revokeObjectURL(url);
+    const now = Date.now();
+    void saveLastExport(now);
+    paintLastExport(now);
+    toast(`Exported ${store.state.notes.length} notes`);
+  };
+
+  const filePicker = h('input', {
+    type: 'file',
+    accept: '.json,application/json',
+    style: 'display:none',
+    onchange: async () => {
+      const file = filePicker.files?.[0];
+      filePicker.value = '';
+      if (!file) return;
+      try {
+        const before = store.state.notes.length;
+        const backup = parseBackup(await file.text());
+        await store.importData(backup.notes, backup.cards);
+        const added = store.state.notes.length - before;
+        toast(added > 0 ? `Imported ${added} new notes` : 'Imported, nothing new to add');
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Import failed', 'err');
+      }
+    },
+  }) as HTMLInputElement;
+
+  const view = h(
+      'div',
+      // data-hold: a background note write (e.g. tag rename) must not wipe an unsaved key
+      { className: 'view', 'data-hold': '' },
+      h('div', { className: 'seclabel' }, 'Settings'),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', {}, 'OpenAI API key'),
+        key,
+        h('span', { className: 'hint' }, 'Stored only in this browser (extension local storage). Used for Explain, Auto-fill, and Ask.'),
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', {}, 'Model'),
+        h('div', { className: 'row', style: 'display:flex; gap:8px; align-items:stretch;' }, model, loadModels),
+        modelList,
+        h('span', { className: 'hint' }, 'Load models to pick from what your key can use, or type one. Small/cheap models work well for this.'),
+      ),
+      h(
+        'div',
+        { className: 'btnrow' },
+        h(
+          'button',
+          {
+            className: 'btn primary',
+            onclick: async () => {
+              try {
+                await store.saveSettings({
+                  openaiKey: key.value.trim(),
+                  model: model.value.trim() || DEFAULT_SETTINGS.model,
+                });
+              } catch (err) {
+                toast(err instanceof Error ? err.message : 'Could not save settings', 'err');
+                return;
+              }
+              toast('Settings saved');
+            },
+          },
+          'Save settings',
+        ),
+      ),
+      h('div', { className: 'seclabel' }, 'Data'),
+      h(
+        'div',
+        { className: 'btnrow', style: 'align-items:center;' },
+        h('button', { className: 'btn ghost', onclick: exportBackup }, 'Export backup'),
+        h('button', { className: 'btn ghost', onclick: () => filePicker.click() }, 'Import backup'),
+        filePicker,
+        lastExportLine,
+      ),
+      h(
+        'span',
+        { className: 'hint' },
+        'Backup is a JSON file with your notes and study progress. Your API key is not included. Import merges: nothing local is deleted, newer copies of a note win.',
+      ),
+      ...tagRenameSection(store),
+  );
+  root.append(view);
+  viewKeys(view, (e) => {
+    if (e.key !== 'Escape') return;
+    // First Esc leaves a field (protecting a half-typed key/tag); second exits
+    if (inField(e)) (e.target as HTMLElement).blur();
+    else store.go({ view: 'list' });
+  });
+
+  // Pre-fill the model picker when a key is already saved. Quiet on failure;
+  // the Load models button surfaces errors when clicked deliberately.
+  if (settings.openaiKey) {
+    void store.aiListModels().then(fillModelList).catch(() => {});
+  }
+}
+
+/** Tag housekeeping: rename "net" to "networking" everywhere at once. */
+function tagRenameSection(store: Store): (HTMLElement | null)[] {
+  let tags = allTags(store.state.notes);
+  if (tags.length === 0) return [null];
+
+  const fromList = h('datalist', { id: 'tag-rename-options' }, ...tags.map((t) => h('option', { value: t })));
+  const from = h('input', {
+    placeholder: 'old tag',
+    list: 'tag-rename-options',
+    style: 'flex:1; min-width:0;',
+  }) as HTMLInputElement;
+  const to = h('input', { placeholder: 'new tag', style: 'flex:1; min-width:0;' }) as HTMLInputElement;
+
+  const rename = async () => {
+    const src = from.value.trim().toLowerCase().replace(/^#/, '');
+    const dst = to.value.trim().toLowerCase().replace(/^#/, '');
+    if (!src || !dst || src === dst) {
+      toast('Enter an old and a new tag name', 'err');
+      return;
+    }
+    if (!tags.includes(src)) {
+      toast(`No notes use "${src}"`, 'err');
+      return;
+    }
+    const affected = store.state.notes.filter((n) => n.tags.includes(src)).length;
+    try {
+      await store.renameTag(src, dst);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not rename tag', 'err');
+      return;
+    }
+    from.value = '';
+    to.value = '';
+    // Settings is held (won't full re-render), so refresh the tag list in place
+    tags = allTags(store.state.notes);
+    fromList.replaceChildren(...tags.map((t) => h('option', { value: t })));
+    toast(`Renamed on ${affected} notes`);
+  };
+
+  return [
+    h('div', { className: 'seclabel' }, 'Tags'),
+    h(
+      'div',
+      { className: 'btnrow', style: 'align-items:center;' },
+      fromList,
+      from,
+      h('span', { className: 'hint' }, 'to'),
+      to,
+      h('button', { className: 'btn ghost', onclick: rename }, 'Rename tag'),
+    ),
+    h('span', { className: 'hint' }, 'Renames the tag on every note. Merges if the new name already exists. Keeps study decks from splitting over "net" vs "networking".'),
+  ];
+}
