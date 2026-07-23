@@ -45,8 +45,12 @@ export default defineBackground(() => {
 
   void log.info('background started', navigator.userAgent);
 
-  browser.runtime.onInstalled.addListener((details) => {
+  browser.runtime.onInstalled.addListener(async (details) => {
     void log.info('onInstalled', details.reason);
+    // onInstalled fires on every reload, not just a fresh install — without
+    // clearing first, re-creating the same ids throws "duplicate id" and the
+    // items can end up missing from the right-click menu.
+    await browser.contextMenus.removeAll();
     browser.contextMenus.create({
       id: 'linux-notes-capture',
       title: 'Add to Linux Notes',
