@@ -96,6 +96,13 @@ export async function mountApp(surface: Surface): Promise<void> {
   const main = h('div', { className: 'main' });
   root.append(topbar, main);
 
+  // "Hide on this site" removes the chat bubble entirely, leaving nothing
+  // on-page to undo it — offer a one-click way back from the popup instead.
+  if (surface === 'popup') {
+    const banner = await chatUnhideBanner(store);
+    if (banner) root.insertBefore(banner, main);
+  }
+
   // Distinguishes navigation (reset scroll + land focus) from a data-driven
   // re-render of the same view (preserve scroll + focus, so logging entries in
   // a row doesn't jump to the top and lose the input).
@@ -213,6 +220,40 @@ function renderWelcome(main: HTMLElement, store: import('@/components/store').St
       ),
     ),
   );
+}
+
+/**
+ * Popup-only: when the chat bubble is hidden on the active tab's site (either
+ * the global toggle is off, or this host is in the per-site hidden list),
+ * offer a one-click way to bring it back without a trip to Settings.
+ */
+async function chatUnhideBanner(store: Store): Promise<HTMLElement | null> {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  const host = tab?.url ? new URL(tab.url).hostname : null;
+  if (!host) return null;
+  const { chat } = store.state.settings;
+  if (chat.enabled && !chat.hiddenHosts.includes(host)) return null;
+
+  const banner = h(
+    'div',
+    { className: 'btnrow', style: 'padding:8px 12px; border-bottom:1px solid var(--border, #292d33);' },
+    h('span', { className: 'hint' }, `Chat bubble hidden on ${host}`),
+    h(
+      'button',
+      {
+        className: 'btn ghost',
+        onclick: async () => {
+          await store.saveSettings({
+            ...store.state.settings,
+            chat: { ...chat, enabled: true, hiddenHosts: chat.hiddenHosts.filter((hh) => hh !== host) },
+          });
+          banner.remove();
+        },
+      },
+      'Show it',
+    ),
+  );
+  return banner;
 }
 
 /** Popup-only: open the docked sidebar (API differs per browser). */
