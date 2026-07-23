@@ -35,7 +35,8 @@ export type AppMessage =
   | { type: 'aiAsk'; question: string }
   | { type: 'aiListModels' }
   | { type: 'codexPing' }
-  | { type: 'chatSend'; turns: ChatTurn[]; model?: string; context?: ChatContext }
+  | { type: 'chatSend'; requestId: string; turns: ChatTurn[]; model?: string; context?: ChatContext }
+  | { type: 'chatCancel'; requestId: string }
   | { type: 'tldrFetch'; term: string }
   | { type: 'importData'; notes: Note[]; cards: CardState[] };
 

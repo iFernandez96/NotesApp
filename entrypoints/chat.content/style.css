@@ -114,6 +114,7 @@
 /* -------------------------------- panel ----------------------------------- */
 
 .panel {
+  position: relative;
   width: 380px;
   max-width: calc(100vw - 32px);
   height: 520px;
@@ -235,16 +236,84 @@
   letter-spacing: 0.08em;
   padding: 8px 9px 4px;
 }
+.menusearch {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 2px 0 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+.menusearch:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.menulist {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.menurow {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.menurow .menuitem {
+  flex: 1;
+  min-width: 0;
+}
+.menuts {
+  flex: none;
+  color: var(--faint);
+  font-size: 10.5px;
+  padding: 0 2px;
+}
+.menuempty {
+  color: var(--faint);
+  font-size: 12px;
+  padding: 8px 9px;
+  text-align: center;
+}
 
 /* ---------------------------------- log ----------------------------------- */
 
+.logwrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .log {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.jumpbtn {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 11.5px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  z-index: 2;
+}
+.jumpbtn:hover {
+  background: var(--surface-2);
 }
 .empty {
   color: var(--dim);
@@ -255,13 +324,31 @@
 }
 .msg {
   display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .msg.user {
-  justify-content: flex-end;
+  align-items: flex-end;
 }
 .msg.bot,
-.msg.note {
-  justify-content: flex-start;
+.msg.note,
+.msg.error {
+  align-items: flex-start;
+}
+.msgactions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+.msg:hover .msgactions,
+.msg:focus-within .msgactions {
+  opacity: 1;
+}
+.ic.small {
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
 }
 .bubbletext {
   max-width: 84%;
@@ -285,6 +372,12 @@
 .msg.bot .bubbletext {
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
+  border-bottom-left-radius: 3px;
+}
+.msg.error .bubbletext {
+  background: transparent;
+  border: 1px dashed var(--danger);
+  color: var(--danger);
   border-bottom-left-radius: 3px;
 }
 .msg.note .bubbletext {
@@ -342,6 +435,10 @@
 }
 .thinking .cursor {
   animation: blink 1s steps(2) infinite;
+}
+.elapsed {
+  color: var(--faint);
+  font-size: 11px;
 }
 .mono {
   font-family: var(--mono);
@@ -416,18 +513,90 @@
   filter: brightness(1.05);
 }
 
+/* --------------------------------- resize --------------------------------- */
+
+.resize-handle {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  z-index: 3;
+  touch-action: none;
+}
+.resize-handle::after {
+  content: '';
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-color: var(--faint);
+  opacity: 0.6;
+}
+.resize-handle:hover::after {
+  opacity: 1;
+}
+/* Corner + cursor direction depends on which side is opposite the current
+   drag anchor — see resizeHandleCorner() in chat.content/index.ts. */
+.resize-handle.corner-br {
+  right: 0;
+  bottom: 0;
+  cursor: nwse-resize;
+}
+.resize-handle.corner-br::after {
+  right: 3px;
+  bottom: 3px;
+  border-right: 2px solid;
+  border-bottom: 2px solid;
+}
+.resize-handle.corner-tl {
+  left: 0;
+  top: 0;
+  cursor: nwse-resize;
+}
+.resize-handle.corner-tl::after {
+  left: 3px;
+  top: 3px;
+  border-left: 2px solid;
+  border-top: 2px solid;
+}
+.resize-handle.corner-tr {
+  right: 0;
+  top: 0;
+  cursor: nesw-resize;
+}
+.resize-handle.corner-tr::after {
+  right: 3px;
+  top: 3px;
+  border-right: 2px solid;
+  border-top: 2px solid;
+}
+.resize-handle.corner-bl {
+  left: 0;
+  bottom: 0;
+  cursor: nesw-resize;
+}
+.resize-handle.corner-bl::after {
+  left: 3px;
+  bottom: 3px;
+  border-left: 2px solid;
+  border-bottom: 2px solid;
+}
+
 /* ----------------------------- drag grid + ghost -------------------------- */
 
 .grid {
   position: fixed;
-  inset: 0;
   z-index: 2147483646;
   pointer-events: none;
+  border-radius: 50%;
   opacity: 0;
-  transition: opacity 130ms ease;
+  transition: opacity 130ms ease, left 60ms linear, top 60ms linear;
   background-image: linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
     linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
-  background-size: 24px 24px;
+  /* Soft radial fade so the patch reads as a spotlight around the drag
+     handle, not a hard-edged disc. Size/background-size are set from JS
+     (GRID_PATCH/GRID in chat.content/index.ts) so there's one source of
+     truth for the snap grid's actual resolution. */
+  mask-image: radial-gradient(circle, black 20%, transparent 100%);
+  -webkit-mask-image: radial-gradient(circle, black 20%, transparent 100%);
 }
 .grid.show {
   opacity: 1;

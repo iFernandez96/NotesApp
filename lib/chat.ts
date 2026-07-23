@@ -9,6 +9,8 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   ts: number;
+  /** A locally-rendered failure note (not a real Codex reply) — lets the UI style it distinctly and offer Retry. */
+  error?: boolean;
 }
 
 export interface ChatSession {
@@ -23,15 +25,88 @@ export interface ChatSession {
   updatedAt: number;
 }
 
+/**
+ * Which screen corner each axis is anchored to, and the offset (px) from it —
+ * keeps a manually-dragged spot in the same visual quadrant across window
+ * resizes and zoom changes, instead of drifting from a frozen absolute {x,y}.
+ */
+export interface ChatPos {
+  anchorX: 'left' | 'right';
+  anchorY: 'top' | 'bottom';
+  offsetX: number;
+  offsetY: number;
+}
+
 /** Persisted widget chrome state (which chat is open, where it sits). */
 export interface ChatUi {
   activeId: string | null;
   minimized: boolean;
-  /** Top-left in px; null means the default bottom-right anchor. */
-  pos: { x: number; y: number } | null;
+  /** null means the default bottom-right anchor. */
+  pos: ChatPos | null;
+  /** null means the default panel size. Re-clamped against the live viewport on every read. */
+  size: { width: number; height: number } | null;
 }
 
-export const DEFAULT_CHAT_UI: ChatUi = { activeId: null, minimized: true, pos: null };
+export const DEFAULT_CHAT_UI: ChatUi = { activeId: null, minimized: true, pos: null, size: null };
+
+export const PANEL_MIN_SIZE = { width: 300, height: 360 };
+
+/** Clamp a persisted/dragged size to sane bounds and the live viewport. */
+export function clampPanelSize(
+  size: { width: number; height: number },
+  viewportW: number,
+  viewportH: number,
+  margin: number,
+): { width: number; height: number } {
+  const maxW = Math.max(PANEL_MIN_SIZE.width, viewportW - margin * 2);
+  const maxH = Math.max(PANEL_MIN_SIZE.height, viewportH - margin * 2);
+  return {
+    width: Math.min(maxW, Math.max(PANEL_MIN_SIZE.width, size.width)),
+    height: Math.min(maxH, Math.max(PANEL_MIN_SIZE.height, size.height)),
+  };
+}
+
+/** Absolute top-left -> corner-relative anchor. */
+export function toAnchoredPos(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  viewportW: number,
+  viewportH: number,
+): ChatPos {
+  const anchorX = x + w / 2 < viewportW / 2 ? 'left' : 'right';
+  const anchorY = y + h / 2 < viewportH / 2 ? 'top' : 'bottom';
+  return {
+    anchorX,
+    anchorY,
+    offsetX: anchorX === 'left' ? x : viewportW - (x + w),
+    offsetY: anchorY === 'top' ? y : viewportH - (y + h),
+  };
+}
+
+/** Reverse of toAnchoredPos: reconstruct absolute top-left at the CURRENT viewport size. */
+export function fromAnchoredPos(
+  pos: ChatPos,
+  w: number,
+  h: number,
+  viewportW: number,
+  viewportH: number,
+): { x: number; y: number } {
+  return {
+    x: pos.anchorX === 'left' ? pos.offsetX : viewportW - w - pos.offsetX,
+    y: pos.anchorY === 'top' ? pos.offsetY : viewportH - h - pos.offsetY,
+  };
+}
+
+/** True for the old absolute {x,y} shape, so a previously-saved position can migrate instead of resetting. */
+export function isLegacyPos(pos: unknown): pos is { x: number; y: number } {
+  return (
+    !!pos &&
+    typeof (pos as Record<string, unknown>).x === 'number' &&
+    typeof (pos as Record<string, unknown>).y === 'number'
+  );
+}
 
 /** Fresh, empty session. Caller supplies now + id (matches createNote's shape). */
 export function newSession(now: number, id: string): ChatSession {

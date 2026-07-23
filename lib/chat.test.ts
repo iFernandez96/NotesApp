@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PANEL_MIN_SIZE,
   appendMessage,
   buildChatPrompt,
+  clampPanelSize,
   deleteSession,
   deriveTitle,
+  fromAnchoredPos,
+  isLegacyPos,
   makeMessage,
   newSession,
   parseSlash,
   renameSession,
+  toAnchoredPos,
   toTurns,
   upsertSession,
 } from './chat';
@@ -115,5 +120,86 @@ describe('buildChatPrompt', () => {
   it('toTurns strips message metadata down to role + content', () => {
     const s = appendMessage(newSession(1, 'a'), makeMessage('user', 'hi', 2, 'm'));
     expect(toTurns(s.messages)).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+});
+
+describe('toAnchoredPos / fromAnchoredPos', () => {
+  it('anchors a bottom-right drop point to right/bottom', () => {
+    // 380x520 panel dropped near the bottom-right of a 1920x1080 viewport
+    const pos = toAnchoredPos(1500, 500, 380, 520, 1920, 1080);
+    expect(pos.anchorX).toBe('right');
+    expect(pos.anchorY).toBe('bottom');
+    expect(pos.offsetX).toBe(1920 - (1500 + 380));
+    expect(pos.offsetY).toBe(1080 - (500 + 520));
+  });
+
+  it('anchors a top-left drop point to left/top', () => {
+    const pos = toAnchoredPos(20, 30, 380, 520, 1920, 1080);
+    expect(pos.anchorX).toBe('left');
+    expect(pos.anchorY).toBe('top');
+    expect(pos.offsetX).toBe(20);
+    expect(pos.offsetY).toBe(30);
+  });
+
+  it('round-trips through both functions at a fixed viewport size', () => {
+    const original = { x: 1200, y: 100, w: 380, h: 520, vw: 1920, vh: 1080 };
+    const pos = toAnchoredPos(original.x, original.y, original.w, original.h, original.vw, original.vh);
+    const back = fromAnchoredPos(pos, original.w, original.h, original.vw, original.vh);
+    expect(back).toEqual({ x: original.x, y: original.y });
+  });
+
+  it('stays in the same visual quadrant when the viewport shrinks (zoom in)', () => {
+    // Dropped bottom-right at 1920x1080 (the reported bug scenario)
+    const pos = toAnchoredPos(1500, 500, 380, 520, 1920, 1080);
+    // Zooming in shrinks the effective CSS-px viewport
+    const zoomed = fromAnchoredPos(pos, 380, 520, 1280, 720);
+    // Still hugging the right/bottom edge by the same fixed offset, not drifting toward the middle
+    expect(zoomed.x).toBe(1280 - 380 - pos.offsetX);
+    expect(zoomed.y).toBe(720 - 520 - pos.offsetY);
+    expect(zoomed.x + 380).toBeGreaterThan(1280 * 0.5); // still right half
+    expect(zoomed.y + 520).toBeGreaterThan(720 * 0.5); // still bottom half
+  });
+
+  it('stays in the same visual quadrant when the viewport grows (zoom out)', () => {
+    const pos = toAnchoredPos(1500, 500, 380, 520, 1920, 1080);
+    const zoomed = fromAnchoredPos(pos, 380, 520, 2560, 1440);
+    expect(zoomed.x + 380).toBeGreaterThan(2560 * 0.5);
+    expect(zoomed.y + 520).toBeGreaterThan(1440 * 0.5);
+  });
+});
+
+describe('isLegacyPos', () => {
+  it('recognizes the old absolute {x, y} shape', () => {
+    expect(isLegacyPos({ x: 10, y: 20 })).toBe(true);
+  });
+
+  it('rejects the new corner-anchored shape', () => {
+    expect(isLegacyPos({ anchorX: 'right', anchorY: 'bottom', offsetX: 16, offsetY: 16 })).toBe(false);
+  });
+
+  it('rejects null and non-objects', () => {
+    expect(isLegacyPos(null)).toBe(false);
+    expect(isLegacyPos(undefined)).toBe(false);
+    expect(isLegacyPos('nope')).toBe(false);
+  });
+});
+
+describe('clampPanelSize', () => {
+  it('passes a size through unchanged when it already fits', () => {
+    expect(clampPanelSize({ width: 400, height: 500 }, 1920, 1080, 16)).toEqual({ width: 400, height: 500 });
+  });
+
+  it('shrinks a size that exceeds the viewport minus margins', () => {
+    const result = clampPanelSize({ width: 2000, height: 2000 }, 1000, 800, 16);
+    expect(result).toEqual({ width: 1000 - 32, height: 800 - 32 });
+  });
+
+  it('grows a size below the minimum up to PANEL_MIN_SIZE', () => {
+    expect(clampPanelSize({ width: 100, height: 100 }, 1920, 1080, 16)).toEqual(PANEL_MIN_SIZE);
+  });
+
+  it('prefers the minimum size even on a viewport too small to fit it (min wins over max)', () => {
+    const result = clampPanelSize({ width: 500, height: 500 }, 200, 200, 16);
+    expect(result).toEqual(PANEL_MIN_SIZE);
   });
 });

@@ -27,14 +27,27 @@ interface HostRequest {
   json?: boolean;
   /** Ask the host to write a verbose trace to its own log file (see the README). */
   debug?: boolean;
+  /** Manual override for the `codex` binary path; blank/absent means auto-detect. */
+  codexPath?: string;
+}
+
+/** Thrown when a call is cancelled locally (via AbortSignal), not a real bridge failure. */
+export class CodexCancelledError extends Error {
+  constructor() {
+    super('Cancelled');
+    this.name = 'CodexCancelledError';
+  }
 }
 
 /**
  * One native-messaging round-trip. Opens a port, posts the request, and tears
  * it down as soon as a reply (or disconnect) arrives — the host process exits
- * with it, so nothing lingers in the background between calls.
+ * with it, so nothing lingers in the background between calls. `signal`, if
+ * given, disconnects the port on abort — the bridge kills its `codex` child
+ * when the port closes, so an abort actually stops the running call rather
+ * than just abandoning the promise.
  */
-function connectHost(payload: HostRequest): Promise<HostReply> {
+function connectHost(payload: HostRequest, signal?: AbortSignal): Promise<HostReply> {
   return new Promise<HostReply>((resolve, reject) => {
     void log.debug(
       'connect',
@@ -78,12 +91,28 @@ function connectHost(payload: HostRequest): Promise<HostReply> {
     });
 
     port.onDisconnect.addListener(() => {
-      // Fires on a missing/broken host, or after we disconnect ourselves (a
-      // no-op once settled). runtime.lastError carries the reason on failure.
+      // Fires on a missing/broken host, on our own disconnect (a no-op once
+      // settled), or on an abort's disconnect (also a no-op — that path
+      // already settled with CodexCancelledError before calling disconnect).
       const reason = browser.runtime.lastError?.message;
       if (!settled) void log.error('disconnected before a reply arrived', reason);
       finish(() => reject(new Error(hostError(reason))));
     });
+
+    if (signal) {
+      if (signal.aborted) {
+        finish(() => reject(new CodexCancelledError()));
+        return;
+      }
+      signal.addEventListener(
+        'abort',
+        () => {
+          void log.debug('cancelled by caller');
+          finish(() => reject(new CodexCancelledError()));
+        },
+        { once: true },
+      );
+    }
 
     port.postMessage(payload);
   });
@@ -96,7 +125,8 @@ function connectHost(payload: HostRequest): Promise<HostReply> {
 export async function callCodex(settings: Settings, prompt: string): Promise<string> {
   const model = settings.model.trim();
   const debug = await isDebugEnabled();
-  const reply = await connectHost({ prompt, model: model || undefined, debug });
+  const codexPath = settings.codexPath.trim() || undefined;
+  const reply = await connectHost({ prompt, model: model || undefined, debug, codexPath });
   if (typeof reply.text === 'string' && reply.text.trim()) return reply.text;
   if (typeof reply.raw === 'string') {
     const parsed = parseCodexReply(reply.raw);
@@ -114,10 +144,12 @@ export async function chatCodex(
   settings: Settings,
   prompt: string,
   model?: string,
+  signal?: AbortSignal,
 ): Promise<CodexReply> {
   const m = (model ?? settings.model).trim();
   const debug = await isDebugEnabled();
-  const reply = await connectHost({ prompt, model: m || undefined, json: true, debug });
+  const codexPath = settings.codexPath.trim() || undefined;
+  const reply = await connectHost({ prompt, model: m || undefined, json: true, debug, codexPath }, signal);
   const raw = typeof reply.raw === 'string' ? reply.raw : reply.text ?? '';
   const parsed = parseCodexReply(raw);
   if (!parsed.text) throw new Error('Codex returned an empty response');

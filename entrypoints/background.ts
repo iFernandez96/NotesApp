@@ -157,6 +157,9 @@ const WRITE_TYPES = new Set<AppMessage['type']>([
  */
 let writeChain: Promise<unknown> = Promise.resolve();
 
+/** In-flight chat requests, keyed by the id the content script generated, so a `chatCancel` can abort the matching one. */
+const abortControllers = new Map<string, AbortController>();
+
 function dispatch(message: AppMessage): Promise<unknown> {
   if (!WRITE_TYPES.has(message.type)) return handle(message);
   const run = writeChain.then(
@@ -326,7 +329,17 @@ async function handle(message: AppMessage): Promise<unknown> {
     case 'chatSend': {
       const settings = await loadSettings();
       const prompt = buildChatPrompt(message.turns, message.context);
-      return chatCodex(settings, prompt, message.model);
+      const controller = new AbortController();
+      abortControllers.set(message.requestId, controller);
+      try {
+        return await chatCodex(settings, prompt, message.model, controller.signal);
+      } finally {
+        abortControllers.delete(message.requestId);
+      }
+    }
+    case 'chatCancel': {
+      abortControllers.get(message.requestId)?.abort();
+      return null;
     }
     case 'importData': {
       const notes = mergeNotes(await loadNotes(), message.notes);

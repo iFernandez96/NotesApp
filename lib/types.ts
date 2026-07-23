@@ -59,6 +59,14 @@ export interface Settings {
   openaiKey: string;
   /** Shared by both modes: OpenAI model id, or `codex -m` value (blank = codex default). */
   model: string;
+  /**
+   * Absolute path to the `codex` binary. Blank (default) means the native
+   * host auto-detects it (tries PATH, then falls back to resolving it
+   * through your login shell, since GUI-launched browsers often don't
+   * inherit PATH additions from .bashrc/.zshrc). Only needed as a manual
+   * escape hatch if auto-detect ever fails on a given machine.
+   */
+  codexPath: string;
   chat: ChatSettings;
 }
 
@@ -66,6 +74,7 @@ export const DEFAULT_SETTINGS: Settings = {
   authMode: 'apikey',
   openaiKey: '',
   model: 'gpt-5.4-mini',
+  codexPath: '',
   chat: { enabled: true, hiddenHosts: [] },
 };
 

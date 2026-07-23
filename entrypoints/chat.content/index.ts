@@ -6,17 +6,21 @@
  * readout, and drag-with-grid-snap.
  */
 import './style.css';
-import type { ChatContext, ChatMessage, ChatSession, ChatUi } from '@/lib/chat';
+import type { ChatContext, ChatMessage, ChatSession, ChatTurn, ChatUi } from '@/lib/chat';
 import {
   DEFAULT_CHAT_UI,
   KNOWN_SLASH,
   SLASH_HELP,
   appendMessage,
+  clampPanelSize,
   deleteSession,
+  fromAnchoredPos,
+  isLegacyPos,
   makeMessage,
   newSession,
   parseSlash,
   renameSession,
+  toAnchoredPos,
   toTurns,
   upsertSession,
 } from '@/lib/chat';
@@ -37,11 +41,26 @@ import {
 import type { Settings } from '@/lib/types';
 
 const MARGIN = 16;
-const GRID = 24; // snap + grid spacing (px)
+const GRID = 12; // snap + grid spacing (px)
+const GRID_PATCH = 200; // diameter (px) of the localized grid spotlight around the drag handle
+const SLOW_AFTER_MS = 4000; // show an elapsed-time hint once a reply takes this long
 const log = createLogger('chat-widget');
 const uuid = () => crypto.randomUUID();
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const host = () => location.hostname;
+
+/** Compact relative time for the chat list (mirrors components/dom.ts's timeAgo, kept local to this bundle). */
+function relTime(ts: number): string {
+  const s = Math.max(1, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return 'now';
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const hr = Math.round(m / 60);
+  if (hr < 24) return `${hr}h`;
+  const d = Math.round(hr / 24);
+  if (d < 30) return `${d}d`;
+  return new Date(ts).toLocaleDateString();
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -139,15 +158,26 @@ class Widget {
   private usageEl!: HTMLElement;
   private titleEl!: HTMLElement;
   private input!: HTMLTextAreaElement;
+  private sendBtn!: HTMLButtonElement;
   private menu!: HTMLElement;
+  private menuSearchEl: HTMLInputElement | null = null;
+  private menuListEl: HTMLElement | null = null;
   private grid!: HTMLElement;
   private ghost!: HTMLElement;
+  private resizeHandle!: HTMLElement;
+  private jumpBtn!: HTMLElement;
+  private thinkingTextEl: HTMLElement | null = null;
 
   private sessions: ChatSession[] = [];
   private ui: ChatUi = { ...DEFAULT_CHAT_UI };
   private pending: ChatSession | null = null;
   private pendingSelection = '';
   private busy = false;
+  private busyStartedAt = 0;
+  private busyTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingRequestId: string | null = null;
+  private nearBottom = true;
+  private chatFilter = '';
   private lastReply: CodexReply | null = null;
   private disposers: Array<() => void> = [];
   private sig = { chats: '', ui: '' };
@@ -181,6 +211,21 @@ class Widget {
       }),
     );
 
+    // Click anywhere outside the widget closes the panel, like most chat
+    // widgets. composedPath() (not e.target) is required for correct
+    // outside-click detection across a shadow-DOM boundary; capture phase so
+    // a page's own document-level stopPropagation() can't silently break it.
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (this.ui.minimized) return;
+      if (this.activeDrag) return;
+      if (e.composedPath().includes(this.wrap)) return;
+      this.setMinimized(true);
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, { capture: true });
+    this.disposers.push(() =>
+      document.removeEventListener('pointerdown', onDocPointerDown, { capture: true }),
+    );
+
     this.syncCollapsed();
     requestAnimationFrame(() => this.place());
     window.addEventListener('resize', this.onResize);
@@ -189,6 +234,30 @@ class Widget {
   destroy(): void {
     for (const d of this.disposers) d();
     window.removeEventListener('resize', this.onResize);
+    this.stopBusyClock();
+    // A mount/unmount cycle (e.g. toggling "Hide on this site") can land
+    // mid-drag; force the same cleanup onUp would have done so no pointer
+    // capture or drag-visual state lingers into the next mount.
+    if (this.activeDrag) {
+      try {
+        this.activeDrag.handle.releasePointerCapture(this.activeDrag.pointerId);
+      } catch {
+        /* already released */
+      }
+      this.grid.classList.remove('show');
+      this.ghost.classList.remove('show');
+      this.wrap.classList.remove('dragging');
+      this.dragMoved = false;
+      this.activeDrag = null;
+    }
+    if (this.activeResizePointerId != null) {
+      try {
+        this.resizeHandle.releasePointerCapture(this.activeResizePointerId);
+      } catch {
+        /* already released */
+      }
+      this.activeResizePointerId = null;
+    }
   }
 
   private onResize = () => this.place();
@@ -219,6 +288,7 @@ class Widget {
     this.pending = id ? null : newSession(Date.now(), uuid());
     void this.persistUi();
     this.closeMenu();
+    this.nearBottom = true; // fresh view of a (probably different) conversation
     this.renderHeader();
     this.renderLog();
     this.input.focus();
@@ -236,7 +306,20 @@ class Widget {
     this.titleEl = el('button', { className: 'title', type: 'button', title: 'Switch chats' });
     this.menu = el('div', { className: 'menu', hidden: true });
     this.logEl = el('div', { className: 'log' });
+    this.jumpBtn = el(
+      'button',
+      { className: 'jumpbtn', type: 'button', title: 'Jump to latest', hidden: true, onclick: () => this.jumpToLatest() },
+      '↓ New messages',
+    );
     this.usageEl = el('div', { className: 'usage', title: 'Context and rate-limit usage (best-effort)' });
+
+    this.logEl.addEventListener('scroll', () => {
+      const nearBottom = this.logEl.scrollHeight - this.logEl.scrollTop - this.logEl.clientHeight < 40;
+      if (nearBottom !== this.nearBottom) {
+        this.nearBottom = nearBottom;
+        this.jumpBtn.hidden = nearBottom;
+      }
+    });
 
     this.input = el('textarea', {
       className: 'input',
@@ -252,6 +335,9 @@ class Widget {
       }
     });
 
+    this.sendBtn = el('button', { className: 'send', type: 'button' }) as HTMLButtonElement;
+    this.updateSendButton();
+
     const head = el(
       'div',
       { className: 'head' },
@@ -259,28 +345,31 @@ class Widget {
       this.titleEl,
       el('span', { className: 'spacer' }),
       el('button', { className: 'ic', type: 'button', title: 'New chat', onclick: () => this.newChat() }, '+'),
-      el('button', { className: 'ic', type: 'button', title: 'Menu', onclick: () => this.toggleMenu() }, '⋯'),
-      el('button', { className: 'ic', type: 'button', title: 'Minimize', onclick: () => this.setMinimized(true) }, '–'),
+      el('button', { className: 'ic', type: 'button', title: 'Menu (Ctrl/Cmd+K)', onclick: () => this.toggleMenu() }, '⋯'),
+      el('button', { className: 'ic', type: 'button', title: 'Minimize (Esc)', onclick: () => this.setMinimized(true) }, '–'),
     );
+
+    this.resizeHandle = el('div', { className: 'resize-handle', title: 'Resize' });
+    this.enableResize();
 
     this.panel = el(
       'div',
       { className: 'panel', role: 'dialog', 'aria-label': 'Codex chat' },
       head,
       this.menu,
-      this.logEl,
+      el('div', { className: 'logwrap' }, this.logEl, this.jumpBtn),
       this.usageEl,
-      el(
-        'div',
-        { className: 'inputrow' },
-        this.input,
-        el('button', { className: 'send', type: 'button', title: 'Send', onclick: () => void this.onSubmit() }, '↩'),
-      ),
+      el('div', { className: 'inputrow' }, this.input, this.sendBtn),
+      this.resizeHandle,
     );
+    this.applySize();
 
     this.grid = el('div', { className: 'grid' });
+    this.grid.style.width = this.grid.style.height = `${GRID_PATCH}px`;
+    this.grid.style.backgroundSize = `${GRID}px ${GRID}px`;
     this.ghost = el('div', { className: 'ghost' });
     this.wrap = el('div', { className: 'wrap' }, this.bubble, this.panel);
+    this.updateResizeHandleCorner();
 
     this.root.append(el('div', { className: 'chatroot' }, this.grid, this.ghost, this.wrap));
 
@@ -297,6 +386,11 @@ class Widget {
       if (t.closest('.menu') || t.closest('.title') || t.closest('.ic')) return;
       this.closeMenu();
     });
+    // Only fires while the panel is actually visible (panel.hidden gates it),
+    // so no extra minimized-check is needed here.
+    this.panel.addEventListener('keydown', (e) => this.onPanelKeydown(e));
+    this.panel.addEventListener('keyup', (e) => e.stopPropagation());
+    this.panel.addEventListener('keypress', (e) => e.stopPropagation());
     this.enableDrag(this.bubble, true);
     this.enableDrag(head, false);
 
@@ -310,13 +404,53 @@ class Widget {
     this.input.style.height = `${Math.min(140, this.input.scrollHeight)}px`;
   }
 
+  /**
+   * Isolate the panel's keys from the host page (stopPropagation, since this
+   * widget stays mounted far longer than a one-shot overlay) and add the two
+   * standard chat-window niceties: Esc closes (menu first if it's open, then
+   * the panel), Tab is trapped inside the panel while it's open.
+   */
+  private onPanelKeydown(e: KeyboardEvent): void {
+    e.stopPropagation();
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (this.menu.hidden) this.toggleMenu();
+      this.menuSearchEl?.focus();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (!this.menu.hidden) {
+        this.closeMenu();
+        return;
+      }
+      this.setMinimized(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      const focusables = [...this.panel.querySelectorAll<HTMLElement>('button,input,textarea')].filter(
+        (f) => !f.hidden && f.offsetParent !== null,
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
   /* -------------------------------- collapse ------------------------------ */
 
   private setMinimized(min: boolean): void {
     this.ui = { ...this.ui, minimized: min };
     void this.persistUi();
     this.syncCollapsed();
-    if (!min) this.input.focus();
+    if (min) this.bubble.focus();
+    else this.input.focus();
   }
 
   private syncCollapsed(): void {
@@ -325,11 +459,57 @@ class Widget {
     this.bubble.hidden = !min;
     this.panel.hidden = min;
     this.closeMenu();
+    this.updateResizeHandleCorner();
     requestAnimationFrame(() => this.place());
     if (!min) {
       this.renderHeader();
       this.renderLog();
     }
+  }
+
+  private jumpToLatest(): void {
+    this.nearBottom = true;
+    this.jumpBtn.hidden = true;
+    this.logEl.scrollTop = this.logEl.scrollHeight;
+  }
+
+  /** Send button doubles as Stop while a request is in flight. */
+  private updateSendButton(): void {
+    if (this.busy) {
+      this.sendBtn.textContent = '⏹';
+      this.sendBtn.title = 'Stop';
+      this.sendBtn.onclick = () => this.cancelPending();
+    } else {
+      this.sendBtn.textContent = '↩';
+      this.sendBtn.title = 'Send';
+      this.sendBtn.onclick = () => void this.onSubmit();
+    }
+  }
+
+  private cancelPending(): void {
+    if (!this.pendingRequestId) return;
+    void sendMessage({ type: 'chatCancel', requestId: this.pendingRequestId });
+  }
+
+  /** codex exec is a genuinely long-running agentic CLI call — give some
+   * sense of progress once a reply is taking a while, beyond the static
+   * thinking cursor. */
+  private startBusyClock(): void {
+    this.busyStartedAt = Date.now();
+    this.stopBusyClock();
+    this.busyTimer = setInterval(() => {
+      if (!this.busy || !this.thinkingTextEl) return;
+      const secs = Math.floor((Date.now() - this.busyStartedAt) / 1000);
+      this.thinkingTextEl.textContent = secs * 1000 >= SLOW_AFTER_MS ? `  still working… ${secs}s` : '';
+    }, 1000);
+  }
+
+  private stopBusyClock(): void {
+    if (this.busyTimer) {
+      clearInterval(this.busyTimer);
+      this.busyTimer = null;
+    }
+    this.thinkingTextEl = null;
   }
 
   /* --------------------------------- render ------------------------------- */
@@ -341,32 +521,60 @@ class Widget {
 
   private renderLog(): void {
     const s = this.activeSession();
+    const lastIdx = s.messages.length - 1;
     this.logEl.replaceChildren(
       ...(s.messages.length
-        ? s.messages.map((m) => this.renderMessage(m))
+        ? s.messages.map((m, i) => this.renderMessage(m, i === lastIdx))
         : [el('div', { className: 'empty' }, 'Ask anything. Your page is shared as context. Codex runs on your ChatGPT plan.')]),
     );
     if (this.busy) this.logEl.append(this.thinkingEl());
     this.scrollLog();
   }
 
-  private scrollLog(): void {
+  /** Respects nearBottom (a scrolled-up user isn't yanked back down) unless force is set. */
+  private scrollLog(force = false): void {
+    if (!force && !this.nearBottom) return;
     requestAnimationFrame(() => {
       this.logEl.scrollTop = this.logEl.scrollHeight;
+      this.nearBottom = true;
+      this.jumpBtn.hidden = true;
     });
   }
 
   private thinkingEl(): HTMLElement {
+    const elapsed = el('span', { className: 'elapsed' });
+    this.thinkingTextEl = elapsed;
     return el(
       'div',
       { className: 'msg bot' },
-      el('div', { className: 'bubbletext thinking' }, el('span', { className: 'mono' }, '$ '), el('span', { className: 'cursor' }, '▌')),
+      el(
+        'div',
+        { className: 'bubbletext thinking' },
+        el('span', { className: 'mono' }, '$ '),
+        el('span', { className: 'cursor' }, '▌'),
+        elapsed,
+      ),
     );
   }
 
-  private renderMessage(m: ChatMessage): HTMLElement {
+  private renderMessage(m: ChatMessage, isLast: boolean): HTMLElement {
     const body = m.role === 'assistant' ? renderRich(m.content) : el('div', { className: 'bubbletext' }, m.content);
-    return el('div', { className: `msg ${m.role === 'user' ? 'user' : 'bot'}` }, body);
+    const actions = el(
+      'div',
+      { className: 'msgactions' },
+      copyMsgButton(m.content),
+      m.role === 'user'
+        ? el('button', { className: 'ic small', type: 'button', title: 'Edit & resend', onclick: () => this.editMessage(m) }, '✎')
+        : null,
+      m.error
+        ? el('button', { className: 'ic small', type: 'button', title: 'Retry', onclick: () => void this.retry(m) }, '↻')
+        : null,
+      m.role === 'assistant' && !m.error && isLast
+        ? el('button', { className: 'ic small', type: 'button', title: 'Regenerate', onclick: () => void this.regenerate() }, '↻')
+        : null,
+    );
+    const cls = `msg ${m.role === 'user' ? 'user' : 'bot'}${m.error ? ' error' : ''}`;
+    return el('div', { className: cls }, body, actions);
   }
 
   private renderUsage(): void {
@@ -377,6 +585,17 @@ class Widget {
 
   private toggleMenu(): void {
     if (!this.menu.hidden) return this.closeMenu();
+    this.chatFilter = '';
+    this.buildMenu();
+    this.menu.hidden = false;
+  }
+
+  private closeMenu(): void {
+    this.menu.hidden = true;
+  }
+
+  /** Rebuilds the whole menu — cheap, and simplest way to stay correct against sessions/active-chat changing while it was closed. */
+  private buildMenu(): void {
     const items: HTMLElement[] = [];
     items.push(this.menuItem('＋ New chat', () => this.newChat()));
     if (this.activeSession().messages.length) {
@@ -386,19 +605,67 @@ class Widget {
     items.push(this.menuItem('⊘ Hide on this site', () => void this.hideOnSite()));
     if (this.sessions.length) {
       items.push(el('div', { className: 'menusep' }, 'Chats'));
-      for (const s of this.sessions) {
-        const active = s.id === this.ui.activeId;
-        items.push(
-          this.menuItem(`${active ? '• ' : ''}${s.title}`, () => this.switchTo(s.id), active),
-        );
-      }
+      // A stable input the list re-renders around (not inside), so typing
+      // doesn't lose focus/cursor position on every keystroke.
+      this.menuSearchEl = el('input', {
+        className: 'menusearch',
+        type: 'text',
+        placeholder: 'Search chats… (Ctrl/Cmd+K)',
+        value: this.chatFilter,
+        oninput: () => {
+          this.chatFilter = this.menuSearchEl?.value ?? '';
+          this.renderChatRows();
+        },
+      }) as HTMLInputElement;
+      items.push(this.menuSearchEl);
+      this.menuListEl = el('div', { className: 'menulist' });
+      items.push(this.menuListEl);
+    } else {
+      this.menuSearchEl = null;
+      this.menuListEl = null;
     }
     this.menu.replaceChildren(...items);
-    this.menu.hidden = false;
+    this.renderChatRows();
   }
 
-  private closeMenu(): void {
-    this.menu.hidden = true;
+  private renderChatRows(): void {
+    if (!this.menuListEl) return;
+    const filter = this.chatFilter.trim().toLowerCase();
+    const filtered = filter
+      ? this.sessions.filter(
+          (s) =>
+            s.title.toLowerCase().includes(filter) ||
+            s.messages.some((m) => m.content.toLowerCase().includes(filter)),
+        )
+      : this.sessions;
+    this.menuListEl.replaceChildren(
+      ...(filtered.length
+        ? filtered.map((s) => this.chatRow(s))
+        : [el('div', { className: 'menuempty' }, 'No chats match.')]),
+    );
+  }
+
+  private chatRow(s: ChatSession): HTMLElement {
+    const active = s.id === this.ui.activeId;
+    return el(
+      'div',
+      { className: `menurow${active ? ' active' : ''}` },
+      this.menuItem(s.title, () => this.switchTo(s.id), active),
+      el('span', { className: 'menuts' }, relTime(s.updatedAt)),
+      el(
+        'button',
+        {
+          className: 'ic small',
+          type: 'button',
+          title: 'Delete chat',
+          onclick: (e: Event) => {
+            e.stopPropagation();
+            this.deleteChat(s.id);
+          },
+        },
+        '✕',
+      ),
+    );
   }
 
   private menuItem(label: string, onClick: () => void, active = false): HTMLElement {
@@ -425,11 +692,18 @@ class Widget {
   }
 
   private deleteActive(): void {
-    const s = this.activeSession();
+    this.deleteChat(this.activeSession().id);
     this.closeMenu();
-    this.sessions = deleteSession(this.sessions, s.id);
+  }
+
+  private deleteChat(id: string): void {
+    this.sessions = deleteSession(this.sessions, id);
     void this.persistChats();
-    this.switchTo(this.sessions[0]?.id ?? null);
+    if (id === this.ui.activeId) {
+      this.switchTo(this.sessions[0]?.id ?? null);
+    } else {
+      this.renderChatRows();
+    }
   }
 
   private async hideOnSite(): Promise<void> {
@@ -490,20 +764,79 @@ class Widget {
     this.pending = null;
     await Promise.all([this.persistChats(), this.persistUi()]);
     this.renderHeader();
+    this.nearBottom = true; // the user's own message — always show it
+    await this.sendAndAppend(s, toTurns(s.messages));
+  }
+
+  /** Resend the same turns that produced a failed reply, in place of it. */
+  private async retry(errorMsg: ChatMessage): Promise<void> {
+    const s = this.activeSession();
+    const idx = s.messages.findIndex((m) => m.id === errorMsg.id);
+    if (idx === -1) return;
+    const trimmed: ChatSession = { ...s, messages: s.messages.slice(0, idx) };
+    this.sessions = upsertSession(this.sessions, trimmed);
+    await this.persistChats();
+    this.nearBottom = true;
+    await this.sendAndAppend(trimmed, toTurns(trimmed.messages));
+  }
+
+  /** Drop the last (successful) assistant reply and ask again from the same turns. */
+  private async regenerate(): Promise<void> {
+    const s = this.activeSession();
+    const last = s.messages[s.messages.length - 1];
+    if (!last || last.role !== 'assistant') return;
+    const trimmed: ChatSession = { ...s, messages: s.messages.slice(0, -1) };
+    this.sessions = upsertSession(this.sessions, trimmed);
+    await this.persistChats();
+    this.nearBottom = true;
+    await this.sendAndAppend(trimmed, toTurns(trimmed.messages));
+  }
+
+  /** Remove a user message (and anything after it) and put its text back in the composer to tweak and resend. */
+  private editMessage(m: ChatMessage): void {
+    const s = this.activeSession();
+    const idx = s.messages.findIndex((x) => x.id === m.id);
+    if (idx === -1) return;
+    const discarding = s.messages.length - idx - 1;
+    if (discarding > 0) {
+      const noun = discarding === 1 ? 'message' : 'messages';
+      if (!window.confirm(`Editing this will remove ${discarding} ${noun} after it. Continue?`)) return;
+    }
+    const trimmed: ChatSession = { ...s, messages: s.messages.slice(0, idx) };
+    this.sessions = upsertSession(this.sessions, trimmed);
+    void this.persistChats();
+    this.input.value = m.content;
+    this.autosize();
+    this.renderHeader();
+    this.renderLog();
+    this.input.focus();
+  }
+
+  /**
+   * Send `turns` for `session` and append the reply (or an error/cancelled
+   * note) to it. Shared by ask/retry/regenerate so Stop, the busy clock, and
+   * error handling stay in one place.
+   */
+  private async sendAndAppend(session: ChatSession, turns: ChatTurn[]): Promise<void> {
     this.busy = true;
+    this.updateSendButton();
+    this.startBusyClock();
     this.renderLog();
 
+    const requestId = uuid();
+    this.pendingRequestId = requestId;
     const context = this.context();
     try {
       const reply = await sendMessage<CodexReply>({
         type: 'chatSend',
-        turns: toTurns(s.messages),
-        model: s.model,
+        requestId,
+        turns,
+        model: session.model,
         context,
       });
       this.pendingSelection = '';
       this.lastReply = reply;
-      const cur = this.sessions.find((x) => x.id === s.id) ?? s;
+      const cur = this.sessions.find((x) => x.id === session.id) ?? session;
       const next = {
         ...appendMessage(cur, makeMessage('assistant', reply.text, Date.now(), uuid())),
         threadId: reply.threadId ?? cur.threadId,
@@ -511,16 +844,21 @@ class Widget {
       this.sessions = upsertSession(this.sessions, next);
       await this.persistChats();
     } catch (err) {
-      void log.error('chatSend failed', err);
-      const cur = this.sessions.find((x) => x.id === s.id) ?? s;
+      const cancelled = err instanceof Error && err.message === 'Cancelled';
+      if (!cancelled) void log.error('chatSend failed', err);
+      const cur = this.sessions.find((x) => x.id === session.id) ?? session;
       const msg = err instanceof Error ? err.message : 'Request failed';
-      this.sessions = upsertSession(
-        this.sessions,
-        appendMessage(cur, makeMessage('assistant', `⚠️ ${msg}`, Date.now(), uuid())),
-      );
+      const bubble = {
+        ...makeMessage('assistant', cancelled ? 'Cancelled' : `⚠️ ${msg}`, Date.now(), uuid()),
+        error: !cancelled,
+      };
+      this.sessions = upsertSession(this.sessions, appendMessage(cur, bubble));
       await this.persistChats();
     } finally {
       this.busy = false;
+      this.pendingRequestId = null;
+      this.stopBusyClock();
+      this.updateSendButton();
       this.renderLog();
       this.renderUsage();
     }
@@ -597,10 +935,15 @@ class Widget {
       return;
     }
     this.busy = true;
+    this.updateSendButton();
+    this.startBusyClock();
+    const requestId = uuid();
+    this.pendingRequestId = requestId;
     this.renderLog();
     try {
       const reply = await sendMessage<CodexReply>({
         type: 'chatSend',
+        requestId,
         turns: [
           ...toTurns(s.messages),
           {
@@ -620,6 +963,9 @@ class Widget {
       this.systemNote(err instanceof Error ? err.message : 'Compact failed');
     } finally {
       this.busy = false;
+      this.pendingRequestId = null;
+      this.stopBusyClock();
+      this.updateSendButton();
       this.renderLog();
     }
   }
@@ -627,6 +973,7 @@ class Widget {
   /* ---------------------------------- drag -------------------------------- */
 
   private dragMoved = false;
+  private activeDrag: { handle: HTMLElement; pointerId: number } | null = null;
 
   private enableDrag(handle: HTMLElement, isBubble: boolean): void {
     let startX = 0;
@@ -634,12 +981,18 @@ class Widget {
     let offX = 0;
     let offY = 0;
     let dragging = false;
+    // Pointermove can fire far more often than the display paints; coalesce
+    // the actual style writes to one requestAnimationFrame per paint instead
+    // of doing them synchronously on every event.
+    let pendingEvent: PointerEvent | null = null;
+    let rafId = 0;
 
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
       if (!isBubble && (e.target as HTMLElement).closest('.ic')) return; // let header buttons click
       dragging = true;
       this.dragMoved = false;
+      this.activeDrag = { handle, pointerId: e.pointerId };
       const rect = this.wrap.getBoundingClientRect();
       startX = e.clientX;
       startY = e.clientY;
@@ -648,6 +1001,27 @@ class Widget {
       handle.setPointerCapture(e.pointerId);
       this.ghost.style.width = `${rect.width}px`;
       this.ghost.style.height = `${rect.height}px`;
+    };
+
+    const applyMove = (e: PointerEvent) => {
+      const rect = this.wrap.getBoundingClientRect();
+      const x = clamp(e.clientX - offX, MARGIN, window.innerWidth - rect.width - MARGIN);
+      const y = clamp(e.clientY - offY, MARGIN, window.innerHeight - rect.height - MARGIN);
+      this.wrap.style.left = `${x}px`;
+      this.wrap.style.top = `${y}px`;
+      const snap = this.snap(x, y, rect.width, rect.height);
+      this.ghost.style.left = `${snap.x}px`;
+      this.ghost.style.top = `${snap.y}px`;
+      // Grid patch follows the live (unsnapped) position, centered on the
+      // wrap. The backgroundPosition counter-offset keeps the rendered grid
+      // lines anchored to real viewport coordinates — otherwise the pattern
+      // would translate with the moving patch box instead of representing
+      // actual snap points.
+      const gLeft = x + rect.width / 2 - GRID_PATCH / 2;
+      const gTop = y + rect.height / 2 - GRID_PATCH / 2;
+      this.grid.style.left = `${gLeft}px`;
+      this.grid.style.top = `${gTop}px`;
+      this.grid.style.backgroundPosition = `${-gLeft}px ${-gTop}px`;
     };
 
     const onMove = (e: PointerEvent) => {
@@ -661,19 +1035,22 @@ class Widget {
         }
       }
       if (!this.dragMoved) return;
-      const rect = this.wrap.getBoundingClientRect();
-      const x = clamp(e.clientX - offX, MARGIN, window.innerWidth - rect.width - MARGIN);
-      const y = clamp(e.clientY - offY, MARGIN, window.innerHeight - rect.height - MARGIN);
-      this.wrap.style.left = `${x}px`;
-      this.wrap.style.top = `${y}px`;
-      const snap = this.snap(x, y, rect.width, rect.height);
-      this.ghost.style.left = `${snap.x}px`;
-      this.ghost.style.top = `${snap.y}px`;
+      pendingEvent = e;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (dragging && pendingEvent) applyMove(pendingEvent);
+      });
     };
 
     const onUp = (e: PointerEvent) => {
       if (!dragging) return;
       dragging = false;
+      this.activeDrag = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       try {
         handle.releasePointerCapture(e.pointerId);
       } catch {
@@ -687,8 +1064,12 @@ class Widget {
       this.grid.classList.remove('show');
       this.ghost.classList.remove('show');
       this.wrap.classList.remove('dragging');
-      this.ui = { ...this.ui, pos: { x: snap.x, y: snap.y } };
+      this.ui = {
+        ...this.ui,
+        pos: toAnchoredPos(snap.x, snap.y, rect.width, rect.height, window.innerWidth, window.innerHeight),
+      };
       void this.persistUi();
+      this.updateResizeHandleCorner();
     };
 
     handle.addEventListener('pointerdown', onDown);
@@ -703,16 +1084,134 @@ class Widget {
     return { x: sx, y: sy };
   }
 
+  /* --------------------------------- resize -------------------------------- */
+
+  private activeResizePointerId: number | null = null;
+
+  /** The resize handle sits on the corner facing AWAY from the anchor, so it always grows toward open screen space. */
+  private resizeHandleCorner(): { cornerX: 'left' | 'right'; cornerY: 'top' | 'bottom' } {
+    const anchorX = this.ui.pos?.anchorX ?? 'right';
+    const anchorY = this.ui.pos?.anchorY ?? 'bottom';
+    return { cornerX: anchorX === 'left' ? 'right' : 'left', cornerY: anchorY === 'top' ? 'bottom' : 'top' };
+  }
+
+  private updateResizeHandleCorner(): void {
+    const { cornerX, cornerY } = this.resizeHandleCorner();
+    this.resizeHandle.className = `resize-handle corner-${cornerY[0]}${cornerX[0]}`;
+  }
+
+  /** Re-clamp the persisted/dragged size against the live viewport; null (default) needs no clamping. */
+  private applySize(): void {
+    if (this.ui.size) {
+      const size = clampPanelSize(this.ui.size, window.innerWidth, window.innerHeight, MARGIN);
+      this.panel.style.width = `${size.width}px`;
+      this.panel.style.height = `${size.height}px`;
+    } else {
+      this.panel.style.width = '';
+      this.panel.style.height = '';
+    }
+  }
+
+  private enableResize(): void {
+    let startX = 0;
+    let startY = 0;
+    let startW = 0;
+    let startH = 0;
+    let resizing = false;
+    let pendingEvent: PointerEvent | null = null;
+    let rafId = 0;
+
+    const onDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      resizing = true;
+      this.activeResizePointerId = e.pointerId;
+      const rect = this.panel.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      startW = rect.width;
+      startH = rect.height;
+      this.resizeHandle.setPointerCapture(e.pointerId);
+      e.preventDefault(); // avoid selecting page text while dragging
+    };
+
+    const applyResize = (e: PointerEvent) => {
+      const { cornerX, cornerY } = this.resizeHandleCorner();
+      // Handle is opposite the anchor: dragging it away from the anchored
+      // corner grows the panel; dragging toward it shrinks. Which raw delta
+      // sign means "grow" depends on which side the handle is on.
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      const widthDelta = cornerX === 'left' ? -dx : dx;
+      const heightDelta = cornerY === 'top' ? -dy : dy;
+      const size = clampPanelSize(
+        { width: startW + widthDelta, height: startH + heightDelta },
+        window.innerWidth,
+        window.innerHeight,
+        MARGIN,
+      );
+      this.panel.style.width = `${size.width}px`;
+      this.panel.style.height = `${size.height}px`;
+      // The anchored corner (not the handle's corner) must stay fixed on
+      // screen — place() already computes wrap's x/y from the anchor using
+      // the panel's current size, so re-running it after every size change
+      // achieves exactly that "grow outward from the anchor" behavior.
+      this.place();
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (!resizing) return;
+      pendingEvent = e;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (resizing && pendingEvent) applyResize(pendingEvent);
+      });
+    };
+
+    const onUp = (e: PointerEvent) => {
+      if (!resizing) return;
+      resizing = false;
+      this.activeResizePointerId = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      try {
+        this.resizeHandle.releasePointerCapture(e.pointerId);
+      } catch {
+        /* already released */
+      }
+      this.ui = {
+        ...this.ui,
+        size: { width: this.panel.offsetWidth, height: this.panel.offsetHeight },
+      };
+      void this.persistUi();
+    };
+
+    this.resizeHandle.addEventListener('pointerdown', onDown);
+    this.resizeHandle.addEventListener('pointermove', onMove);
+    this.resizeHandle.addEventListener('pointerup', onUp);
+    this.resizeHandle.addEventListener('pointercancel', onUp);
+  }
+
   /** Position the wrap: persisted spot, or default bottom-right, clamped. */
   private place(): void {
+    this.applySize();
     const rect = this.wrap.getBoundingClientRect();
     const w = rect.width || 60;
     const h = rect.height || 60;
+    let pos = this.ui.pos;
+    // Migrate a pre-anchoring absolute {x,y} (from before this fix) into the
+    // corner-relative shape once, instead of silently resetting it to default.
+    if (pos && isLegacyPos(pos)) {
+      pos = toAnchoredPos(pos.x, pos.y, w, h, window.innerWidth, window.innerHeight);
+      this.ui = { ...this.ui, pos };
+      void this.persistUi();
+    }
     let x: number;
     let y: number;
-    if (this.ui.pos) {
-      x = this.ui.pos.x;
-      y = this.ui.pos.y;
+    if (pos) {
+      ({ x, y } = fromAnchoredPos(pos, w, h, window.innerWidth, window.innerHeight));
     } else {
       x = window.innerWidth - w - MARGIN;
       y = window.innerHeight - h - MARGIN;
@@ -725,6 +1224,17 @@ class Widget {
 }
 
 /* -------------------------------- rendering ------------------------------- */
+
+/** Copy an entire message (not just a code block) — useful for the prose half of an answer too. */
+function copyMsgButton(content: string): HTMLElement {
+  const btn = el('button', { className: 'ic small', type: 'button', title: 'Copy message' }, '⧉');
+  btn.addEventListener('click', () => {
+    void navigator.clipboard?.writeText(content);
+    btn.textContent = '✓';
+    setTimeout(() => (btn.textContent = '⧉'), 1000);
+  });
+  return btn;
+}
 
 /** Minimal markdown: fenced code blocks (copyable) + inline code. */
 function renderRich(text: string): HTMLElement {

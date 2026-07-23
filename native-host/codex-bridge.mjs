@@ -24,7 +24,7 @@
  * anything that actually fails always gets one line, flag or not, since
  * failures here are rare and are the entire reason this file exists.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -44,6 +44,49 @@ function log(line) {
   } catch {
     // Logging must never crash the bridge.
   }
+}
+
+/**
+ * A browser launched from a GUI (desktop launcher/dock, not a terminal)
+ * usually does NOT inherit the PATH additions an interactive shell gets from
+ * .bashrc/.zshrc — which is exactly how version managers like nvm/asdf put
+ * `codex` on PATH. That makes "works when I run it myself, not when the
+ * extension does" the single most common failure mode here, so resolve a
+ * real absolute path once (cached for this process's lifetime) instead of
+ * trusting the inherited PATH blindly.
+ */
+let cachedCodexPath;
+
+function resolveCodexPath() {
+  if (cachedCodexPath !== undefined) return cachedCodexPath;
+
+  // Fast path: already resolvable with the PATH we were launched with.
+  const direct = spawnSync('codex', ['--version'], { stdio: 'ignore' });
+  if (!direct.error) {
+    cachedCodexPath = 'codex';
+    return cachedCodexPath;
+  }
+
+  // Fall back to the user's own login+interactive shell, which sources
+  // .zprofile/.zshrc, .bash_profile/.bashrc, etc. — wherever nvm/asdf/a
+  // custom PATH export actually lives — without us having to guess which.
+  const shell = process.env.SHELL || '/bin/sh';
+  const res = spawnSync(shell, ['-ilc', 'command -v codex'], { encoding: 'utf8' });
+  // Shell startup can print unrelated banners/noise before the real output
+  // (observed: a themed-prompt system-info banner whose closing ANSI reset
+  // code lands on the same line as the actual path, with no newline between
+  // them) — strip ANSI escapes and only trust a line that actually looks
+  // like a path to a `codex` binary.
+  const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+  const lines = (res.stdout || '').split('\n').map((l) => stripAnsi(l).trim());
+  const resolved = lines.reverse().find((l) => l === 'codex' || l.endsWith('/codex'));
+  cachedCodexPath = resolved || null;
+  log(
+    cachedCodexPath
+      ? `resolved codex via ${shell} -ilc: ${cachedCodexPath}`
+      : `codex not found on direct PATH or via ${shell} -ilc 'command -v codex'`,
+  );
+  return cachedCodexPath;
 }
 
 /** Read framed messages off a raw byte stream, invoking onMessage per frame. */
@@ -76,8 +119,14 @@ function send(obj) {
   process.stdout.write(Buffer.concat([header, body]));
 }
 
+// The extension disconnecting the port (e.g. the user hit "stop") ends our
+// stdin — without tracking the spawned child, Node's default behavior on
+// exit does NOT kill it, so the `codex` call would keep running as an
+// orphan, burning quota for a request the user explicitly cancelled.
+let activeChild = null;
+
 /** Run `codex exec` with the prompt on stdin; resolve with the final stdout text. */
-function runCodex(prompt, model, json, debug) {
+function runCodex(prompt, model, json, debug, codexPathOverride) {
   return new Promise((resolve) => {
     const args = [
       'exec',
@@ -91,16 +140,32 @@ function runCodex(prompt, model, json, debug) {
     ];
     if (model) args.push('-m', model);
 
-    if (debug) log(`spawn: codex ${args.join(' ')} (promptLen=${prompt.length})`);
+    // An explicit override (Settings > Codex CLI path) always wins over
+    // auto-detection — the user's manual escape hatch for a machine where
+    // detection doesn't work.
+    const codexPath = codexPathOverride || resolveCodexPath();
+    if (!codexPath) {
+      const detail =
+        'codex not found on PATH, and not found via your login shell either. ' +
+        'Install the Codex CLI and run `codex login` — if it works in a terminal but ' +
+        'not here, the browser was likely launched without your shell PATH (nvm/asdf ' +
+        'PATH exports live in .bashrc/.zshrc, which only load for interactive shells). ' +
+        'You can also set an exact path in Settings > Codex CLI path.';
+      log(`FATAL: ${detail}`);
+      resolve({ ok: false, error: detail });
+      return;
+    }
+    if (debug) log(`spawn: ${codexPath} ${args.join(' ')} (promptLen=${prompt.length})`);
 
     let child;
     try {
-      child = spawn('codex', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      child = spawn(codexPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       log(`FATAL spawn threw: ${err.message}`);
       resolve({ ok: false, error: `Could not launch codex: ${err.message}` });
       return;
     }
+    activeChild = child;
 
     let out = '';
     let errOut = '';
@@ -108,6 +173,7 @@ function runCodex(prompt, model, json, debug) {
     child.stderr.on('data', (d) => (errOut += d.toString('utf8')));
 
     child.on('error', (err) => {
+      activeChild = null;
       log(`FATAL child error: code=${err.code ?? '(none)'} ${err.message}`);
       resolve({
         ok: false,
@@ -118,10 +184,14 @@ function runCodex(prompt, model, json, debug) {
       });
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
+      activeChild = null;
       const text = out.trim();
-      if (debug) log(`exit: code=${code} stdoutLen=${out.length} stderrLen=${errOut.length}`);
-      if (code === 0 && text) {
+      if (debug) log(`exit: code=${code} signal=${signal ?? '(none)'} stdoutLen=${out.length} stderrLen=${errOut.length}`);
+      if (signal) {
+        // Killed by us (stdin closed -> the extension disconnected/cancelled).
+        resolve({ ok: false, error: 'Cancelled' });
+      } else if (code === 0 && text) {
         // json mode returns the raw JSONL stream for the extension to parse;
         // plain mode returns just the final answer text.
         resolve(json ? { ok: true, raw: out } : { ok: true, text });
@@ -144,10 +214,23 @@ readFrames(process.stdin, async (msg) => {
   }
   const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : undefined;
   const debug = msg.debug === true;
-  if (debug) log(`request: model=${model ?? '(default)'} json=${msg.json === true}`);
-  send(await runCodex(msg.prompt, model, msg.json === true, debug));
+  const codexPathOverride = typeof msg.codexPath === 'string' && msg.codexPath.trim() ? msg.codexPath.trim() : undefined;
+  if (debug) log(`request: model=${model ?? '(default)'} json=${msg.json === true} codexPathOverride=${codexPathOverride ?? '(none)'}`);
+  send(await runCodex(msg.prompt, model, msg.json === true, debug, codexPathOverride));
 });
 
-// When the browser closes the port, stdin ends — exit so nothing lingers.
-process.stdin.on('end', () => process.exit(0));
-process.stdin.on('close', () => process.exit(0));
+// When the browser closes the port (including an explicit cancel), stdin
+// ends. Kill any in-flight `codex` call first — otherwise it keeps running
+// as an orphan after this process exits — then exit so nothing lingers.
+function shutdown() {
+  if (activeChild) {
+    try {
+      activeChild.kill('SIGTERM');
+    } catch {
+      // Already gone.
+    }
+  }
+  process.exit(0);
+}
+process.stdin.on('end', shutdown);
+process.stdin.on('close', shutdown);

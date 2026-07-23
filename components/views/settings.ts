@@ -102,6 +102,14 @@ export function renderSettings(root: HTMLElement, store: Store): void {
     ),
   );
 
+  const codexPathInput = h('input', {
+    className: 'mono',
+    value: settings.codexPath,
+    placeholder: 'leave blank to auto-detect',
+    autocomplete: 'off',
+    style: 'width:100%;',
+  }) as HTMLInputElement;
+
   const codexField = h(
     'div',
     { className: 'field' },
@@ -116,6 +124,13 @@ export function renderSettings(root: HTMLElement, store: Store): void {
       'span',
       { className: 'hint' },
       'One-time setup: install the Codex CLI, run `codex login`, then `node native-host/install.mjs` (see the README). No API key is used in this mode.',
+    ),
+    h('label', { style: 'margin-top:8px;' }, 'Codex CLI path (advanced)'),
+    codexPathInput,
+    h(
+      'span',
+      { className: 'hint' },
+      "Only needed if Test Codex says it can't find codex. Auto-detection tries PATH first, then your login shell (covers nvm/asdf-managed installs) — this overrides both. Browsers can't show a real file-path picker, so paste the output of running `which codex` yourself.",
     ),
   );
 
@@ -209,6 +224,7 @@ export function renderSettings(root: HTMLElement, store: Store): void {
                   authMode: authSelect.value === 'codex' ? 'codex' : 'apikey',
                   openaiKey: key.value.trim(),
                   model: model.value.trim() || DEFAULT_SETTINGS.model,
+                  codexPath: codexPathInput.value.trim(),
                   chat: chatEnabled
                     ? { ...store.state.settings.chat, enabled: chatEnabled.checked }
                     : store.state.settings.chat,
