@@ -18,6 +18,8 @@ export interface ChatSession {
   title: string;
   /** Optional per-chat Codex model (`/model`); blank falls back to Settings.model. */
   model?: string;
+  /** Optional per-chat reasoning effort (`/effort`); blank falls back to the user's own ~/.codex/config.toml default. */
+  effort?: string;
   messages: ChatMessage[];
   /** Codex thread id, when the bridge reports one — reserved for resume. */
   threadId?: string;
@@ -181,6 +183,7 @@ export const SLASH_HELP: ReadonlyArray<{ cmd: string; usage: string; help: strin
   { cmd: 'new', usage: '/new', help: 'Start a new chat' },
   { cmd: 'clear', usage: '/clear', help: 'Clear this chat' },
   { cmd: 'model', usage: '/model [name]', help: 'Show or set the Codex model' },
+  { cmd: 'effort', usage: '/effort [level]', help: 'Show or set the reasoning effort (e.g. low/medium/high)' },
   { cmd: 'rename', usage: '/rename <title>', help: 'Rename this chat' },
   { cmd: 'delete', usage: '/delete', help: 'Delete this chat' },
   { cmd: 'status', usage: '/status', help: 'Show context + 5h/weekly usage' },

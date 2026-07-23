@@ -12,7 +12,7 @@
  * no-approvals posture (pure text Q&A, no filesystem writes, no repo needed) so
  * answers ride the user's ChatGPT subscription. Register it with install.mjs.
  *
- * Request : { "prompt": string, "model"?: string, "json"?: boolean, "debug"?: boolean }
+ * Request : { "prompt": string, "model"?: string, "effort"?: string, "json"?: boolean, "debug"?: boolean }
  * Response: { "ok": true, "text": string }        (plain mode)
  *         | { "ok": true, "raw": string }         (json mode: codex exec --json stream)
  *         | { "ok": false, "error": string }
@@ -126,7 +126,7 @@ function send(obj) {
 let activeChild = null;
 
 /** Run `codex exec` with the prompt on stdin; resolve with the final stdout text. */
-function runCodex(prompt, model, json, debug, codexPathOverride) {
+function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
   return new Promise((resolve) => {
     const args = [
       'exec',
@@ -139,6 +139,9 @@ function runCodex(prompt, model, json, debug, codexPathOverride) {
       'read-only', // never write to the filesystem; exec mode never pauses for approvals
     ];
     if (model) args.push('-m', model);
+    // Reasoning effort isn't a first-class flag, just a config override —
+    // blank/absent leaves the user's own ~/.codex/config.toml value in place.
+    if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
 
     // An explicit override (Settings > Codex CLI path) always wins over
     // auto-detection — the user's manual escape hatch for a machine where
@@ -213,10 +216,14 @@ readFrames(process.stdin, async (msg) => {
     return;
   }
   const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : undefined;
+  const effort = typeof msg.effort === 'string' && msg.effort.trim() ? msg.effort.trim() : undefined;
   const debug = msg.debug === true;
   const codexPathOverride = typeof msg.codexPath === 'string' && msg.codexPath.trim() ? msg.codexPath.trim() : undefined;
-  if (debug) log(`request: model=${model ?? '(default)'} json=${msg.json === true} codexPathOverride=${codexPathOverride ?? '(none)'}`);
-  send(await runCodex(msg.prompt, model, msg.json === true, debug, codexPathOverride));
+  if (debug)
+    log(
+      `request: model=${model ?? '(default)'} effort=${effort ?? '(default)'} json=${msg.json === true} codexPathOverride=${codexPathOverride ?? '(none)'}`,
+    );
+  send(await runCodex(msg.prompt, model, effort, msg.json === true, debug, codexPathOverride));
 });
 
 // When the browser closes the port (including an explicit cancel), stdin

@@ -23,6 +23,8 @@ interface HostReply {
 interface HostRequest {
   prompt: string;
   model?: string;
+  /** Reasoning effort override (codex's `model_reasoning_effort`); blank/absent means the user's own ~/.codex/config.toml default. */
+  effort?: string;
   /** Ask the host to run `codex exec --json` and return the raw event stream. */
   json?: boolean;
   /** Ask the host to write a verbose trace to its own log file (see the README). */
@@ -138,18 +140,25 @@ export async function callCodex(settings: Settings, prompt: string): Promise<str
 /**
  * Multi-turn chat path. Runs `codex exec --json` so we can surface token /
  * context / rate-limit info alongside the answer. `model` overrides
- * Settings.model for this call (per-chat `/model`).
+ * Settings.model for this call (per-chat `/model`). `effort` sets
+ * `model_reasoning_effort` (per-chat `/effort`); blank leaves the user's own
+ * ~/.codex/config.toml default in place.
  */
 export async function chatCodex(
   settings: Settings,
   prompt: string,
   model?: string,
+  effort?: string,
   signal?: AbortSignal,
 ): Promise<CodexReply> {
   const m = (model ?? settings.model).trim();
+  const e = (effort ?? '').trim();
   const debug = await isDebugEnabled();
   const codexPath = settings.codexPath.trim() || undefined;
-  const reply = await connectHost({ prompt, model: m || undefined, json: true, debug, codexPath }, signal);
+  const reply = await connectHost(
+    { prompt, model: m || undefined, effort: e || undefined, json: true, debug, codexPath },
+    signal,
+  );
   const raw = typeof reply.raw === 'string' ? reply.raw : reply.text ?? '';
   const parsed = parseCodexReply(raw);
   if (!parsed.text) throw new Error('Codex returned an empty response');

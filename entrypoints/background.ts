@@ -332,7 +332,7 @@ async function handle(message: AppMessage): Promise<unknown> {
       const controller = new AbortController();
       abortControllers.set(message.requestId, controller);
       try {
-        return await chatCodex(settings, prompt, message.model, controller.signal);
+        return await chatCodex(settings, prompt, message.model, message.effort, controller.signal);
       } finally {
         abortControllers.delete(message.requestId);
       }

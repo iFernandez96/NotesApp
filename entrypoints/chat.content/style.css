@@ -455,11 +455,8 @@
 .usage {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
-  padding: 0 12px;
-  min-height: 0;
-}
-.usage:not(:empty) {
   padding: 6px 12px;
   border-top: 1px solid var(--border-soft);
 }
@@ -471,6 +468,13 @@
   border: 1px solid var(--border-soft);
   border-radius: 999px;
   padding: 1px 8px;
+}
+/* Current config (model/effort), not a usage stat — accent-tinted so it
+   reads as "what you're talking to" at a glance, distinct from the plain
+   gray context/rate-limit chips next to it. */
+.chip-model {
+  color: var(--accent);
+  border-color: var(--accent-dim);
 }
 
 /* --------------------------------- input ---------------------------------- */

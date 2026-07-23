@@ -291,6 +291,7 @@ class Widget {
     this.nearBottom = true; // fresh view of a (probably different) conversation
     this.renderHeader();
     this.renderLog();
+    this.renderUsage(); // model/effort chip is per-chat — must refresh on switch
     this.input.focus();
   }
 
@@ -578,7 +579,10 @@ class Widget {
   }
 
   private renderUsage(): void {
-    this.usageEl.replaceChildren(...usageChips(this.lastReply));
+    // Model/effort is always known (client-side config) and shown first so
+    // "what am I talking to" is readily visible from the moment a chat
+    // opens, not just after a reply reports usage.
+    this.usageEl.replaceChildren(modelEffortChip(this.activeSession()), ...usageChips(this.lastReply));
   }
 
   /* --------------------------------- menu --------------------------------- */
@@ -832,6 +836,7 @@ class Widget {
         requestId,
         turns,
         model: session.model,
+        effort: session.effort,
         context,
       });
       this.pendingSelection = '';
@@ -895,7 +900,26 @@ class Widget {
           await this.persistUi();
         }
         await this.persistChats();
+        this.renderUsage();
         this.systemNote(`Model set to ${arg} for this chat.`);
+        return;
+      }
+      case 'effort': {
+        const s = this.activeSession();
+        if (!arg) {
+          this.systemNote(`Reasoning effort: ${s.effort || '(account default)'}. Set with /effort <level>, e.g. low/medium/high.`);
+          return;
+        }
+        const next = { ...s, effort: arg, updatedAt: Date.now() };
+        this.sessions = upsertSession(this.sessions, next);
+        if (!this.ui.activeId) {
+          this.ui = { ...this.ui, activeId: next.id };
+          this.pending = null;
+          await this.persistUi();
+        }
+        await this.persistChats();
+        this.renderUsage();
+        this.systemNote(`Reasoning effort set to ${arg} for this chat.`);
         return;
       }
       case 'rename':
@@ -953,6 +977,7 @@ class Widget {
           },
         ],
         model: s.model,
+        effort: s.effort,
       });
       const summary = makeMessage('assistant', `📎 Summary of earlier conversation:\n\n${reply.text}`, Date.now(), uuid());
       const compacted: ChatSession = { ...s, messages: [summary], updatedAt: Date.now() };
@@ -1269,6 +1294,17 @@ function renderRich(text: string): HTMLElement {
   return box;
 }
 
+/**
+ * Always-visible "what am I talking to" chip: model + reasoning effort for
+ * the active chat. Both are known client-side (session override, or the
+ * account/codex-config default) so this never has to wait for a reply.
+ */
+function modelEffortChip(session: ChatSession): HTMLElement {
+  const model = session.model?.trim() || 'default';
+  const effort = session.effort?.trim() || 'default';
+  return chip(`${model} · ${effort} effort`, 'chip-model');
+}
+
 /** Compact usage chips from the last reply; empty when nothing was reported. */
 function usageChips(reply: CodexReply | null): HTMLElement[] {
   const chips: HTMLElement[] = [];
@@ -1281,8 +1317,8 @@ function usageChips(reply: CodexReply | null): HTMLElement[] {
   return chips;
 }
 
-function chip(text: string): HTMLElement {
-  return el('span', { className: 'chip' }, text);
+function chip(text: string, extraClass?: string): HTMLElement {
+  return el('span', { className: extraClass ? `chip ${extraClass}` : 'chip' }, text);
 }
 
 function fmtTokens(n: number): string {

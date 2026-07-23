@@ -119,8 +119,8 @@ Once Codex is set up (above), a draggable chat bubble sits in the bottom-right c
 - **Drag it anywhere.** Grab the bubble (or the panel header) and move it; while dragging, a grid appears and a dashed outline shows where it will snap. Its position is remembered.
 - **Multiple saved chats.** The `⋯` menu switches, renames, deletes, and starts chats. Everything persists across page loads and browser restarts, and stays in sync across tabs.
 - **Your page is context.** The current page title and URL are sent with your messages. Right-click any highlighted text → **Ask Codex about "…"** drops it into the chat.
-- **Slash commands** (type `/help` to list): `/new`, `/clear`, `/model [name]`, `/rename`, `/delete`, `/status`, `/compact`, `/help`.
-- **Usage readout.** A row of chips shows context-window use and your 5-hour / weekly rate-limit usage — best-effort: it displays whatever your installed `codex` reports, and quietly omits anything it doesn't.
+- **Slash commands** (type `/help` to list): `/new`, `/clear`, `/model [name]`, `/effort [level]`, `/rename`, `/delete`, `/status`, `/compact`, `/help`.
+- **Status readout, always visible.** A row of chips under the log shows the model and reasoning effort the active chat is using (accent-colored) plus context-window use and your 5-hour / weekly rate-limit usage once a reply reports it — best-effort: it displays whatever your installed `codex` reports, and quietly omits anything it doesn't.
 - **Hiding it.** Use the panel menu's **Hide on this site**, or turn the bubble off everywhere in **Settings → Chat widget**. Re-enable a site from the hidden-sites list in Settings.
 
 ## Debug logging
