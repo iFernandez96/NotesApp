@@ -58,9 +58,7 @@ function runCodex(prompt, model) {
       '-C',
       tmpdir(), // neutral cwd so no local repo context bleeds in
       '-s',
-      'read-only', // never write to the filesystem
-      '-a',
-      'never', // never pause for approvals (would hang a headless call)
+      'read-only', // never write to the filesystem; exec mode never pauses for approvals
     ];
     if (model) args.push('-m', model);
 
