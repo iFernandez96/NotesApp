@@ -49,7 +49,9 @@ export interface AllData {
 }
 
 /** Overlay control messages sent background -> content script. */
-export type OverlayMessage = { type: 'toggleOverlay'; selection: string };
+export type OverlayMessage =
+  | { type: 'toggleOverlay'; selection: string }
+  | { type: 'openChat'; selection?: string };
 
 export interface Ok<T> {
   ok: true;

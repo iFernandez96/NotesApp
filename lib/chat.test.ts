@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendMessage,
+  buildChatPrompt,
   deleteSession,
   deriveTitle,
   makeMessage,
   newSession,
   parseSlash,
   renameSession,
+  toTurns,
   upsertSession,
 } from './chat';
 
@@ -81,5 +83,37 @@ describe('session helpers', () => {
     const a = newSession(1, 'a');
     const b = newSession(2, 'b');
     expect(deleteSession([a, b], 'a').map((s) => s.id)).toEqual(['b']);
+  });
+});
+
+describe('buildChatPrompt', () => {
+  const turns = [
+    { role: 'user' as const, content: 'what is chmod?' },
+    { role: 'assistant' as const, content: 'It changes file permissions.' },
+    { role: 'user' as const, content: 'and chown?' },
+  ];
+
+  it('renders the transcript with role labels and an assistant cue', () => {
+    const p = buildChatPrompt(turns);
+    expect(p).toContain('User: what is chmod?');
+    expect(p).toContain('Assistant: It changes file permissions.');
+    expect(p).toContain('User: and chown?');
+    expect(p.trimEnd().endsWith('Assistant:')).toBe(true);
+  });
+
+  it('includes page title/url and selection when context is given', () => {
+    const p = buildChatPrompt(turns, {
+      url: 'https://ex.com/a',
+      title: 'Example',
+      selection: 'sudo chown',
+    });
+    expect(p).toContain('Example');
+    expect(p).toContain('https://ex.com/a');
+    expect(p).toContain('sudo chown');
+  });
+
+  it('toTurns strips message metadata down to role + content', () => {
+    const s = appendMessage(newSession(1, 'a'), makeMessage('user', 'hi', 2, 'm'));
+    expect(toTurns(s.messages)).toEqual([{ role: 'user', content: 'hi' }]);
   });
 });

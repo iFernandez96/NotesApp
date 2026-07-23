@@ -36,6 +36,11 @@ export default defineBackground(() => {
       title: 'Add to Linux Notes',
       contexts: ['selection'],
     });
+    browser.contextMenus.create({
+      id: 'linux-notes-chat',
+      title: 'Ask Codex about "%s"', // %s is the highlighted text
+      contexts: ['selection'],
+    });
     void updateBadge();
     // One-time hello on a fresh install (not on updates/reloads)
     if (details.reason === 'install') {
@@ -54,6 +59,12 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'linux-notes-capture' && tab?.id != null) {
       void openOverlay(tab, info.selectionText ?? '');
+    } else if (info.menuItemId === 'linux-notes-chat' && tab?.id != null) {
+      // Ask the on-page chat widget to open with the selection. Silent if the
+      // page can't host a content script (e.g. browser-internal pages).
+      void browser.tabs
+        .sendMessage(tab.id, { type: 'openChat', selection: info.selectionText ?? '' })
+        .catch(() => {});
     }
   });
 
