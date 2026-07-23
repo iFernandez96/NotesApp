@@ -11,6 +11,31 @@ export interface ChatMessage {
   ts: number;
   /** A locally-rendered failure note (not a real Codex reply) — lets the UI style it distinctly and offer Retry. */
   error?: boolean;
+  /** Files/images the user attached to this message. Metadata only — bytes are
+   * sent to Codex at send time, never persisted in chat history. */
+  attachments?: Attachment[];
+}
+
+/** Display metadata for an attachment kept in chat history (no bytes). */
+export interface Attachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'text' | 'other';
+  size: number;
+  /** Where it came from: a picked file, or an image scraped off the page. */
+  source: 'upload' | 'page';
+}
+
+/** Classify an attachment from its MIME type / filename. */
+export function attachmentKind(mimeType: string, name = ''): Attachment['kind'] {
+  if (mimeType.startsWith('image/')) return 'image';
+  if (mimeType.startsWith('text/')) return 'text';
+  if (/^(application\/(json|xml|javascript|x-sh|x-yaml|yaml|toml)|application\/.*\+xml)$/.test(mimeType))
+    return 'text';
+  if (/\.(txt|md|markdown|json|ya?ml|toml|csv|tsv|log|ini|conf|cfg|xml|html?|css|js|jsx|ts|tsx|py|rb|go|rs|c|h|cpp|hpp|java|kt|sh|bash|zsh|sql|env)$/i.test(name))
+    return 'text';
+  return 'other';
 }
 
 export interface ChatSession {
@@ -188,6 +213,7 @@ export const SLASH_HELP: ReadonlyArray<{ cmd: string; usage: string; help: strin
   { cmd: 'delete', usage: '/delete', help: 'Delete this chat' },
   { cmd: 'status', usage: '/status', help: 'Show context + 5h/weekly usage' },
   { cmd: 'compact', usage: '/compact', help: 'Summarize the chat to reclaim context' },
+  { cmd: 'images', usage: '/images', help: 'Attach all images on the page' },
   { cmd: 'help', usage: '/help', help: 'List commands' },
 ];
 
@@ -206,6 +232,24 @@ export interface ChatContext {
   selection?: string;
 }
 
+/**
+ * An image sent with a chat turn. Either inline bytes (`dataBase64`, for
+ * uploaded/inline images) or a `url` the bridge downloads (for cross-origin page
+ * images — keeps the native-messaging payload small). One of the two is set.
+ */
+export interface OutgoingImage {
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+  url?: string;
+}
+
+/** A text file sent with a chat turn; its contents get inlined into the prompt. */
+export interface OutgoingFile {
+  name: string;
+  content: string;
+}
+
 export function toTurns(messages: ChatMessage[]): ChatTurn[] {
   return messages.map((m) => ({ role: m.role, content: m.content }));
 }
@@ -220,7 +264,12 @@ const CHAT_SYSTEM =
  * context. Continuity is by transcript replay (the whole thread each turn),
  * which works on any Codex version regardless of session-resume support.
  */
-export function buildChatPrompt(turns: ChatTurn[], context?: ChatContext): string {
+export function buildChatPrompt(
+  turns: ChatTurn[],
+  context?: ChatContext,
+  files?: OutgoingFile[],
+  imageCount = 0,
+): string {
   const parts: string[] = [CHAT_SYSTEM];
   if (context) {
     const ctx = [`The user is on a web page titled "${context.title}" (${context.url}).`];
@@ -228,6 +277,18 @@ export function buildChatPrompt(turns: ChatTurn[], context?: ChatContext): strin
       ctx.push(`They highlighted this text on the page:\n"""\n${context.selection.trim()}\n"""`);
     }
     parts.push(ctx.join('\n'));
+  }
+  if (files?.length) {
+    parts.push(
+      files
+        .map((f) => `The user attached a file "${f.name}". Its contents:\n"""\n${f.content}\n"""`)
+        .join('\n\n'),
+    );
+  }
+  if (imageCount > 0) {
+    parts.push(
+      `The user attached ${imageCount} image${imageCount === 1 ? '' : 's'}, provided to you directly. Describe or use ${imageCount === 1 ? 'it' : 'them'} as relevant to their message.`,
+    );
   }
   const transcript = turns
     .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.content}`)

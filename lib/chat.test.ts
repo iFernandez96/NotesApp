@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   PANEL_MIN_SIZE,
   appendMessage,
+  attachmentKind,
   buildChatPrompt,
   clampPanelSize,
   deleteSession,
@@ -120,6 +121,35 @@ describe('buildChatPrompt', () => {
   it('toTurns strips message metadata down to role + content', () => {
     const s = appendMessage(newSession(1, 'a'), makeMessage('user', 'hi', 2, 'm'));
     expect(toTurns(s.messages)).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  it('inlines attached text-file contents', () => {
+    const p = buildChatPrompt(turns, undefined, [{ name: 'notes.txt', content: 'line one\nline two' }]);
+    expect(p).toContain('notes.txt');
+    expect(p).toContain('line one\nline two');
+  });
+
+  it('notes attached image count (plural/singular)', () => {
+    expect(buildChatPrompt(turns, undefined, undefined, 1)).toContain('attached 1 image');
+    expect(buildChatPrompt(turns, undefined, undefined, 3)).toContain('attached 3 images');
+    expect(buildChatPrompt(turns)).not.toContain('attached');
+  });
+});
+
+describe('attachmentKind', () => {
+  it('classifies images by MIME', () => {
+    expect(attachmentKind('image/png', 'a.png')).toBe('image');
+    expect(attachmentKind('image/jpeg')).toBe('image');
+  });
+  it('classifies text by MIME or extension', () => {
+    expect(attachmentKind('text/plain', 'a.txt')).toBe('text');
+    expect(attachmentKind('application/json')).toBe('text');
+    expect(attachmentKind('', 'script.ts')).toBe('text');
+    expect(attachmentKind('', 'data.csv')).toBe('text');
+  });
+  it('falls back to other for unknown binary types', () => {
+    expect(attachmentKind('application/pdf', 'a.pdf')).toBe('other');
+    expect(attachmentKind('application/octet-stream', 'blob.bin')).toBe('other');
   });
 });
 

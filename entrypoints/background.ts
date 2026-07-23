@@ -330,11 +330,23 @@ async function handle(message: AppMessage): Promise<unknown> {
       return listCodexModels(await loadSettings());
     case 'chatSend': {
       const settings = await loadSettings();
-      const prompt = buildChatPrompt(message.turns, message.context);
+      const prompt = buildChatPrompt(
+        message.turns,
+        message.context,
+        message.files,
+        message.images?.length ?? 0,
+      );
       const controller = new AbortController();
       abortControllers.set(message.requestId, controller);
       try {
-        return await chatCodex(settings, prompt, message.model, message.effort, controller.signal);
+        return await chatCodex(
+          settings,
+          prompt,
+          message.model,
+          message.effort,
+          controller.signal,
+          message.images,
+        );
       } finally {
         abortControllers.delete(message.requestId);
       }

@@ -27,9 +27,73 @@
  * failures here are rare and are the entire reason this file exists.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // skip anything bigger than this per image
+const IMAGE_CALL_TIMEOUT_MS = 240000; // guard: `codex exec --image` can hang (codex bug)
+
+/** File extension for a temp image, from its MIME type. */
+function imageExt(mimeType = '') {
+  const m = mimeType.toLowerCase();
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  return 'png';
+}
+
+/**
+ * Write each attached image to a temp file so `codex exec -i` can read it.
+ * Inline bytes (dataBase64) are decoded; a `url` is downloaded here in Node
+ * (no browser CORS), keeping the native-messaging payload small for page
+ * images. Returns the temp paths that were actually created.
+ */
+async function materializeImages(images, debug) {
+  const paths = [];
+  let i = 0;
+  for (const img of images) {
+    i += 1;
+    const path = join(tmpdir(), `codex-img-${process.pid}-${Date.now()}-${i}.${imageExt(img.mimeType)}`);
+    try {
+      let buf;
+      if (typeof img.dataBase64 === 'string' && img.dataBase64) {
+        buf = Buffer.from(img.dataBase64, 'base64');
+      } else if (typeof img.url === 'string' && img.url && typeof fetch === 'function') {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 15000);
+        try {
+          const res = await fetch(img.url, { signal: ctrl.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          buf = Buffer.from(await res.arrayBuffer());
+        } finally {
+          clearTimeout(t);
+        }
+      } else {
+        continue;
+      }
+      if (!buf || buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
+        if (debug) log(`image skipped (${img.name}): ${!buf ? 'no data' : `${buf.length} bytes`}`);
+        continue;
+      }
+      writeFileSync(path, buf);
+      paths.push(path);
+    } catch (err) {
+      log(`image failed (${img.name || img.url || 'inline'}): ${err.message}`);
+    }
+  }
+  return paths;
+}
+
+function cleanupFiles(paths) {
+  for (const p of paths) {
+    try {
+      unlinkSync(p);
+    } catch {
+      // Best-effort; temp dir gets cleared by the OS anyway.
+    }
+  }
+}
 
 const LOG_PATH = join(homedir(), '.cache', 'linux-notes', 'codex-bridge.log');
 const MAX_LOG_BYTES = 2 * 1024 * 1024; // rotate (truncate) past this
@@ -128,11 +192,16 @@ function send(obj) {
 let activeChild = null;
 
 /** Run `codex exec` with the prompt on stdin; resolve with the final stdout text. */
-function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
+async function runCodex(prompt, model, effort, json, debug, codexPathOverride, images) {
+  // Attached images become temp files passed via `-i`. `codex exec --json`
+  // hangs with images (codex bug), so force plain mode whenever any exist.
+  const imagePaths = images && images.length ? await materializeImages(images, debug) : [];
+  const useJson = json && imagePaths.length === 0;
+
   return new Promise((resolve) => {
     const args = [
       'exec',
-      ...(json ? ['--json'] : []), // json mode: emit the structured event stream
+      ...(useJson ? ['--json'] : []), // json mode: emit the structured event stream
       '-', // read the prompt from stdin
       '--skip-git-repo-check', // don't require a git repo
       '-C',
@@ -140,6 +209,7 @@ function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
       '-s',
       'read-only', // never write to the filesystem; exec mode never pauses for approvals
     ];
+    for (const p of imagePaths) args.push('-i', p);
     if (model) args.push('-m', model);
     // Reasoning effort isn't a first-class flag, just a config override —
     // blank/absent leaves the user's own ~/.codex/config.toml value in place.
@@ -167,10 +237,26 @@ function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
       child = spawn(codexPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       log(`FATAL spawn threw: ${err.message}`);
+      cleanupFiles(imagePaths);
       resolve({ ok: false, error: `Could not launch codex: ${err.message}` });
       return;
     }
     activeChild = child;
+
+    // Image calls can hang (codex bug); kill after a ceiling so we fail loudly
+    // instead of leaving the user staring at a spinner forever.
+    let timedOut = false;
+    const timer = imagePaths.length
+      ? setTimeout(() => {
+          timedOut = true;
+          log('image call timed out; killing codex');
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }, IMAGE_CALL_TIMEOUT_MS)
+      : null;
 
     let out = '';
     let errOut = '';
@@ -179,6 +265,8 @@ function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
 
     child.on('error', (err) => {
       activeChild = null;
+      if (timer) clearTimeout(timer);
+      cleanupFiles(imagePaths);
       log(`FATAL child error: code=${err.code ?? '(none)'} ${err.message}`);
       resolve({
         ok: false,
@@ -191,15 +279,19 @@ function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
 
     child.on('close', (code, signal) => {
       activeChild = null;
+      if (timer) clearTimeout(timer);
+      cleanupFiles(imagePaths);
       const text = out.trim();
       if (debug) log(`exit: code=${code} signal=${signal ?? '(none)'} stdoutLen=${out.length} stderrLen=${errOut.length}`);
-      if (signal) {
+      if (timedOut) {
+        resolve({ ok: false, error: 'Codex timed out on the image request. Try fewer/smaller images.' });
+      } else if (signal) {
         // Killed by us (stdin closed -> the extension disconnected/cancelled).
         resolve({ ok: false, error: 'Cancelled' });
       } else if (code === 0 && text) {
         // json mode returns the raw JSONL stream for the extension to parse;
         // plain mode returns just the final answer text.
-        resolve(json ? { ok: true, raw: out } : { ok: true, text });
+        resolve(useJson ? { ok: true, raw: out } : { ok: true, text });
       } else {
         const detail = errOut.trim() || `codex exited with code ${code}`;
         log(`FAILED: exit=${code} detail=${detail.slice(0, 1000)}`);
@@ -294,11 +386,12 @@ readFrames(process.stdin, async (msg) => {
   const effort = typeof msg.effort === 'string' && msg.effort.trim() ? msg.effort.trim() : undefined;
   const debug = msg.debug === true;
   const codexPathOverride = typeof msg.codexPath === 'string' && msg.codexPath.trim() ? msg.codexPath.trim() : undefined;
+  const images = Array.isArray(msg.images) ? msg.images : undefined;
   if (debug)
     log(
-      `request: model=${model ?? '(default)'} effort=${effort ?? '(default)'} json=${msg.json === true} codexPathOverride=${codexPathOverride ?? '(none)'}`,
+      `request: model=${model ?? '(default)'} effort=${effort ?? '(default)'} json=${msg.json === true} images=${images?.length ?? 0} codexPathOverride=${codexPathOverride ?? '(none)'}`,
     );
-  send(await runCodex(msg.prompt, model, effort, msg.json === true, debug, codexPathOverride));
+  send(await runCodex(msg.prompt, model, effort, msg.json === true, debug, codexPathOverride, images));
 });
 
 // When the browser closes the port (including an explicit cancel), stdin

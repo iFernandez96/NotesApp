@@ -4,6 +4,7 @@
  * browser launches on demand and shells out to `codex exec`. Only ever invoked
  * from the background worker. See README "Use your ChatGPT subscription".
  */
+import type { OutgoingImage } from './chat';
 import { createLogger, isDebugEnabled } from './log';
 import type { Settings } from './types';
 
@@ -43,6 +44,8 @@ interface HostRequest {
   debug?: boolean;
   /** Manual override for the `codex` binary path; blank/absent means auto-detect. */
   codexPath?: string;
+  /** Images to attach via `codex exec -i` (bridge writes temp files). */
+  images?: OutgoingImage[];
 }
 
 /** Thrown when a call is cancelled locally (via AbortSignal), not a real bridge failure. */
@@ -174,13 +177,26 @@ export async function chatCodex(
   model?: string,
   effort?: string,
   signal?: AbortSignal,
+  images?: OutgoingImage[],
 ): Promise<CodexReply> {
   const m = (model ?? settings.model).trim();
   const e = (effort ?? '').trim();
   const debug = await isDebugEnabled();
   const codexPath = settings.codexPath.trim() || undefined;
+  // `codex exec --json` hangs when images are attached (open codex bug), so
+  // image turns run in plain mode — the answer still comes back, we just don't
+  // get the usage/rate-limit event stream for that turn.
+  const hasImages = !!images?.length;
   const reply = await connectHost(
-    { prompt, model: m || undefined, effort: e || undefined, json: true, debug, codexPath },
+    {
+      prompt,
+      model: m || undefined,
+      effort: e || undefined,
+      json: !hasImages,
+      debug,
+      codexPath,
+      images: hasImages ? images : undefined,
+    },
     signal,
   );
   const raw = typeof reply.raw === 'string' ? reply.raw : reply.text ?? '';
