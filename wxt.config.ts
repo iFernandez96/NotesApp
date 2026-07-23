@@ -5,7 +5,7 @@ export default defineConfig({
     name: 'Linux Notes',
     description:
       'Capture Linux commands, flags, and definitions from any page. Search, organize, and study them.',
-    permissions: ['storage', 'activeTab', 'contextMenus', 'alarms'],
+    permissions: ['storage', 'activeTab', 'contextMenus', 'alarms', 'nativeMessaging'],
     host_permissions: ['https://api.openai.com/*', 'https://raw.githubusercontent.com/*'],
     commands: {
       'capture-note': {

@@ -39,12 +39,22 @@ export interface CardState {
   lapses?: number;
 }
 
+/**
+ * Where AI calls go. 'apikey' hits the OpenAI API with the user's key (billed
+ * per token). 'codex' routes through the local Codex CLI over a native-messaging
+ * host, so calls ride the user's ChatGPT subscription instead.
+ */
+export type AuthMode = 'apikey' | 'codex';
+
 export interface Settings {
+  authMode: AuthMode;
   openaiKey: string;
+  /** Shared by both modes: OpenAI model id, or `codex -m` value (blank = codex default). */
   model: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
+  authMode: 'apikey',
   openaiKey: '',
   model: 'gpt-5.4-mini',
 };
