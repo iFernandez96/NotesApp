@@ -215,6 +215,10 @@ export class Store {
     return sendMessage<string[]>({ type: 'aiListModels' });
   }
 
+  codexPing(): Promise<string> {
+    return sendMessage<string>({ type: 'codexPing' });
+  }
+
   async importData(notes: Note[], cards: CardState[]): Promise<void> {
     const data = await sendMessage<{ notes: Note[]; cards: CardState[] }>({
       type: 'importData',

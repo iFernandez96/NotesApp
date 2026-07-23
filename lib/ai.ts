@@ -1,6 +1,7 @@
 /**
  * OpenAI calls (Responses API). Only ever invoked from the background worker.
  */
+import { callCodex, extractJson } from './codex';
 import type { AiDraft } from './messages';
 import type { Settings } from './types';
 
@@ -80,22 +81,49 @@ function extractOutputText(data: any): string {
   return parts.join('');
 }
 
+/**
+ * Codex returns free text, so we can't lean on json_schema. Spell the shape out
+ * in the prompt and append it to the same SYSTEM instructions the API path uses,
+ * then dig the JSON back out of whatever prose Codex wrapped around it.
+ */
+const JSON_INSTRUCTION = `Respond with ONLY a JSON object, no prose and no code fences, shaped exactly:
+{"term": string, "definition": string, "example": string, "tags": string[]}
+- term: the command, flag, or concept being defined
+- definition: plain, terse explanation, 1-3 sentences
+- example: one realistic runnable shell example, or "" if not applicable
+- tags: 1-3 lowercase topic tags`;
+
+async function draft(settings: Settings, input: string): Promise<AiDraft> {
+  if (settings.authMode === 'codex') {
+    const prompt = `${SYSTEM}\n\n${input}\n\n${JSON_INSTRUCTION}`;
+    return JSON.parse(extractJson(await callCodex(settings, prompt))) as AiDraft;
+  }
+  return JSON.parse(await callOpenAI(settings, input, true)) as AiDraft;
+}
+
+async function ask(settings: Settings, input: string): Promise<string> {
+  if (settings.authMode === 'codex') {
+    return callCodex(settings, `${SYSTEM}\n\n${input}`);
+  }
+  return callOpenAI(settings, input, false);
+}
+
 export async function explainSelection(
   settings: Settings,
   text: string,
   pageTitle: string,
 ): Promise<AiDraft> {
   const input = `I highlighted this while reading a page titled "${pageTitle}":\n\n${text}\n\nExplain it as a note I can study later. If it is a command or flag, use that as the term.`;
-  return JSON.parse(await callOpenAI(settings, input, true)) as AiDraft;
+  return draft(settings, input);
 }
 
 export async function autofillTerm(settings: Settings, term: string): Promise<AiDraft> {
   const input = `Write a study note for the Linux/networking term: ${term}`;
-  return JSON.parse(await callOpenAI(settings, input, true)) as AiDraft;
+  return draft(settings, input);
 }
 
 export async function askQuestion(settings: Settings, question: string): Promise<string> {
-  return callOpenAI(settings, question, false);
+  return ask(settings, question);
 }
 
 /** Model ids that make no sense as a text-generation model for this app. */

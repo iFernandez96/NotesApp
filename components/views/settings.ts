@@ -10,6 +10,14 @@ const STALE_AFTER = 14 * 24 * 60 * 60 * 1000;
 export function renderSettings(root: HTMLElement, store: Store): void {
   const { settings } = store.state;
 
+  const authSelect = h(
+    'select',
+    { className: 'mono', style: 'width:100%;' },
+    h('option', { value: 'apikey' }, 'OpenAI API key (pay per token)'),
+    h('option', { value: 'codex' }, 'Codex CLI — use your ChatGPT subscription'),
+  ) as HTMLSelectElement;
+  authSelect.value = settings.authMode;
+
   const key = h('input', {
     type: 'password',
     className: 'mono',
@@ -53,6 +61,66 @@ export function renderSettings(root: HTMLElement, store: Store): void {
     },
     'Load models',
   ) as HTMLButtonElement;
+
+  const testCodex = h(
+    'button',
+    {
+      className: 'btn ghost',
+      onclick: async () => {
+        const btn = testCodex as HTMLButtonElement;
+        btn.classList.add('busy');
+        try {
+          await store.codexPing();
+          toast('Codex bridge is working');
+        } catch (err) {
+          toast(err instanceof Error ? err.message : 'Codex bridge failed', 'err');
+        } finally {
+          btn.classList.remove('busy');
+        }
+      },
+    },
+    'Test Codex',
+  ) as HTMLButtonElement;
+
+  /* ---------- auth-mode fields (toggled by the picker above) ---------- */
+
+  const keyField = h(
+    'div',
+    { className: 'field' },
+    h('label', {}, 'OpenAI API key'),
+    key,
+    h(
+      'span',
+      { className: 'hint' },
+      'Stored only in this browser (extension local storage). Used for Explain, Auto-fill, and Ask.',
+    ),
+  );
+
+  const codexField = h(
+    'div',
+    { className: 'field' },
+    h('label', {}, 'Codex CLI'),
+    h(
+      'div',
+      { className: 'btnrow', style: 'align-items:center;' },
+      testCodex,
+      h('span', { className: 'hint' }, 'Runs on your machine via your ChatGPT subscription — no API key or per-token billing.'),
+    ),
+    h(
+      'span',
+      { className: 'hint' },
+      'One-time setup: install the Codex CLI, run `codex login`, then `node native-host/install.mjs` (see the README). No API key is used in this mode.',
+    ),
+  );
+
+  // The model picker's "Load models" needs the API, so it's API-key only.
+  const applyMode = (mode: string) => {
+    const codex = mode === 'codex';
+    keyField.style.display = codex ? 'none' : '';
+    codexField.style.display = codex ? '' : 'none';
+    loadModels.style.display = codex ? 'none' : '';
+  };
+  authSelect.onchange = () => applyMode(authSelect.value);
 
   /* ---------- backup ---------- */
 
@@ -108,10 +176,12 @@ export function renderSettings(root: HTMLElement, store: Store): void {
       h(
         'div',
         { className: 'field' },
-        h('label', {}, 'OpenAI API key'),
-        key,
-        h('span', { className: 'hint' }, 'Stored only in this browser (extension local storage). Used for Explain, Auto-fill, and Ask.'),
+        h('label', {}, 'AI backend'),
+        authSelect,
+        h('span', { className: 'hint' }, 'Use your own OpenAI API key, or route AI calls through the Codex CLI on your computer to use your ChatGPT subscription.'),
       ),
+      keyField,
+      codexField,
       h(
         'div',
         { className: 'field' },
@@ -130,6 +200,7 @@ export function renderSettings(root: HTMLElement, store: Store): void {
             onclick: async () => {
               try {
                 await store.saveSettings({
+                  authMode: authSelect.value === 'codex' ? 'codex' : 'apikey',
                   openaiKey: key.value.trim(),
                   model: model.value.trim() || DEFAULT_SETTINGS.model,
                 });
@@ -160,6 +231,7 @@ export function renderSettings(root: HTMLElement, store: Store): void {
       ...tagRenameSection(store),
   );
   root.append(view);
+  applyMode(settings.authMode); // start with the right fields shown/hidden
   viewKeys(view, (e) => {
     if (e.key !== 'Escape') return;
     // First Esc leaves a field (protecting a half-typed key/tag); second exits
@@ -167,9 +239,10 @@ export function renderSettings(root: HTMLElement, store: Store): void {
     else store.go({ view: 'list' });
   });
 
-  // Pre-fill the model picker when a key is already saved. Quiet on failure;
-  // the Load models button surfaces errors when clicked deliberately.
-  if (settings.openaiKey) {
+  // Pre-fill the model picker when a key is already saved (API-key mode only;
+  // listModels needs the API). Quiet on failure; the Load models button
+  // surfaces errors when clicked deliberately.
+  if (settings.authMode === 'apikey' && settings.openaiKey) {
     void store.aiListModels().then(fillModelList).catch(() => {});
   }
 }

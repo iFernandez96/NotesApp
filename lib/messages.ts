@@ -32,6 +32,7 @@ export type AppMessage =
   | { type: 'aiAutofill'; term: string }
   | { type: 'aiAsk'; question: string }
   | { type: 'aiListModels' }
+  | { type: 'codexPing' }
   | { type: 'tldrFetch'; term: string }
   | { type: 'importData'; notes: Note[]; cards: CardState[] };
 

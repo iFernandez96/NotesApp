@@ -17,7 +17,7 @@ You get the app in three places: a toolbar popup, a docked sidebar, and a full-p
 - Cheatsheet view, a distraction-free reading layout grouped by tag, prints clean
 - Flashcards with 3-box Leitner scheduling: missed cards reset to box 1 and come back later in the same session, box 2 is due after 2 days, box 3 after 7. Undo a fat-fingered grade with `u`, suspend junk cards with `s`, and repeatedly missed cards surface as "trouble cards" on the study hub
 - Type-it mode: see the description, type the command, get a strict token diff. Recognition is not recall
-- AI explain, auto-fill, and ask, using your own OpenAI key
+- AI explain, auto-fill, and ask, using either your own OpenAI key or the Codex CLI on your machine (your ChatGPT subscription, no per-token billing)
 
 ## Dev setup
 
@@ -77,7 +77,39 @@ To rebind `Alt+N`: in Chrome go to `chrome://extensions/shortcuts`. In Firefox/Z
 
 ## AI setup
 
+Settings has an **AI backend** picker with two options.
+
+### Option 1: OpenAI API key (pay per token)
+
 Paste your OpenAI API key into Settings. It stays in the extension's local storage, calls go straight from the extension to `api.openai.com`, nothing passes through any server of mine. Hit **Load models** (or just save a key and reopen Settings) and the model field turns into a dropdown of every chat model your key can use. You can still type any model id by hand.
+
+### Option 2: Codex CLI (use your ChatGPT subscription)
+
+Route AI calls through the [Codex CLI](https://developers.openai.com/codex/) on your computer instead. Once you've logged in with your ChatGPT account, Codex usage is covered by your **subscription** rather than per-token API billing, so no OpenAI API key is needed.
+
+A browser extension can't run a CLI directly, so a tiny native-messaging host (`native-host/codex-bridge.mjs`) sits between them. The browser **launches it on demand** for each AI call and it exits when the call finishes — there's no server to keep running in the background.
+
+One-time setup:
+
+1. Install the Codex CLI and sign in with your ChatGPT account:
+   ```
+   codex login          # or: codex login --device-auth   (headless machines)
+   ```
+   Confirm it's working with `codex login status`.
+2. Register the bridge with your browser (run from the repo root):
+   ```
+   node native-host/install.mjs                      # Firefox / Zen
+   node native-host/install.mjs --chrome-id=<extid>  # also register Chrome/Chromium
+   ```
+   For Chrome, copy `<extid>` from `chrome://extensions` (turn on Developer mode). Firefox/Zen needs no id — the manifest is keyed to the extension's fixed add-on id. Re-run the installer if you move the repo; `--uninstall` removes the manifests.
+3. In the extension: **Settings → AI backend → "Codex CLI"**, then **Save settings**. Hit **Test Codex** to confirm the bridge answers.
+
+Notes:
+
+- The bridge runs `codex exec` read-only with approvals disabled — it only ever returns text answers, it never writes to your filesystem or runs as a coding agent.
+- The optional **Model** field maps to `codex -m`; leave it blank to use your account's default model.
+- Everything stays on your machine: the extension talks to the local host, the host talks to `codex`. Nothing passes through any server of mine.
+- Requires Node and `codex` on your `PATH`. Linux and macOS are supported by the installer (Windows registers native hosts via the registry — see the Codex docs).
 
 ## Where your data lives
 

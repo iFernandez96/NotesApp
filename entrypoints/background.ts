@@ -1,4 +1,5 @@
 import { askQuestion, autofillTerm, explainSelection, listModels } from '@/lib/ai';
+import { pingCodex } from '@/lib/codex';
 import { mergeCards, mergeNotes } from '@/lib/backup';
 import type { AllData, AppMessage, OverlayMessage, Result } from '@/lib/messages';
 import { appendEntry, createEntry, createNote, renameTag } from '@/lib/notes';
@@ -277,6 +278,8 @@ async function handle(message: AppMessage): Promise<unknown> {
       return askQuestion(await loadSettings(), message.question);
     case 'aiListModels':
       return listModels(await loadSettings());
+    case 'codexPing':
+      return pingCodex(await loadSettings());
     case 'importData': {
       const notes = mergeNotes(await loadNotes(), message.notes);
       const cards = pruneStates(mergeCards(await loadCards(), message.cards), buildDeck(notes));
