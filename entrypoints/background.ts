@@ -1,5 +1,6 @@
 import { askQuestion, autofillTerm, explainSelection, listModels } from '@/lib/ai';
-import { pingCodex } from '@/lib/codex';
+import { buildChatPrompt } from '@/lib/chat';
+import { chatCodex, pingCodex } from '@/lib/codex';
 import { mergeCards, mergeNotes } from '@/lib/backup';
 import type { AllData, AppMessage, OverlayMessage, Result } from '@/lib/messages';
 import { appendEntry, createEntry, createNote, renameTag } from '@/lib/notes';
@@ -35,6 +36,11 @@ export default defineBackground(() => {
       title: 'Add to Linux Notes',
       contexts: ['selection'],
     });
+    browser.contextMenus.create({
+      id: 'linux-notes-chat',
+      title: 'Ask Codex about "%s"', // %s is the highlighted text
+      contexts: ['selection'],
+    });
     void updateBadge();
     // One-time hello on a fresh install (not on updates/reloads)
     if (details.reason === 'install') {
@@ -53,6 +59,12 @@ export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'linux-notes-capture' && tab?.id != null) {
       void openOverlay(tab, info.selectionText ?? '');
+    } else if (info.menuItemId === 'linux-notes-chat' && tab?.id != null) {
+      // Ask the on-page chat widget to open with the selection. Silent if the
+      // page can't host a content script (e.g. browser-internal pages).
+      void browser.tabs
+        .sendMessage(tab.id, { type: 'openChat', selection: info.selectionText ?? '' })
+        .catch(() => {});
     }
   });
 
@@ -280,6 +292,11 @@ async function handle(message: AppMessage): Promise<unknown> {
       return listModels(await loadSettings());
     case 'codexPing':
       return pingCodex(await loadSettings());
+    case 'chatSend': {
+      const settings = await loadSettings();
+      const prompt = buildChatPrompt(message.turns, message.context);
+      return chatCodex(settings, prompt, message.model);
+    }
     case 'importData': {
       const notes = mergeNotes(await loadNotes(), message.notes);
       const cards = pruneStates(mergeCards(await loadCards(), message.cards), buildDeck(notes));
