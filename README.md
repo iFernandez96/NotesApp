@@ -119,9 +119,13 @@ Once Codex is set up (above), a draggable chat bubble sits in the bottom-right c
 - **Drag it anywhere.** Grab the bubble (or the panel header) and move it; while dragging, a grid appears and a dashed outline shows where it will snap. Its position is remembered.
 - **Multiple saved chats.** The `⋯` menu switches, renames, deletes, and starts chats. Everything persists across page loads and browser restarts, and stays in sync across tabs.
 - **Your page is context.** The current page title and URL are sent with your messages. Right-click any highlighted text → **Ask Codex about "…"** drops it into the chat.
-- **Slash commands** (type `/help` to list): `/new`, `/clear`, `/model [name]`, `/effort [level]`, `/rename`, `/delete`, `/status`, `/compact`, `/help`.
+- **Attach files and images.** The **📎** button (or paste, or drop) attaches images and text files to your message: images go to Codex via `codex exec -i` (vision), and text files are inlined into the prompt. Attachments show as chips above the composer — remove any before sending.
+- **Read the page's images.** The **🖼** button (or `/images`) grabs every reasonably-sized image on the current page and attaches them, so you can ask "what's in these diagrams?" about the page you're on. Cross-origin images are fetched by the local bridge (no extra browser permissions); tiny icons are skipped.
+- **Slash commands** (type `/help` to list): `/new`, `/clear`, `/model [name]`, `/effort [level]`, `/rename`, `/delete`, `/status`, `/compact`, `/images`, `/help`.
 - **Status readout, always visible.** A row of chips under the log shows the model and reasoning effort the active chat is using (accent-colored) plus context-window use and your 5-hour / weekly rate-limit usage once a reply reports it — best-effort: it displays whatever your installed `codex` reports, and quietly omits anything it doesn't.
 - **Hiding it.** Use the panel menu's **Hide on this site**, or turn the bubble off everywhere in **Settings → Chat widget**. Re-enable a site from the hidden-sites list in Settings.
+
+**Notes on attachments.** PNG/JPEG are the safe image formats. Because a `codex` bug makes `codex exec --json` hang when images are attached, image turns run in plain mode — the answer still comes back, but the usage/context chips don't update for that turn. Attachments aren't saved in chat history (only their names show on the message), and Retry/Regenerate re-send text only, not the images.
 
 ## Debug logging
 

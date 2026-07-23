@@ -3,7 +3,7 @@
  * background worker. The background is the single writer to storage and the
  * only place that calls OpenAI.
  */
-import type { ChatContext, ChatTurn } from './chat';
+import type { ChatContext, ChatTurn, OutgoingFile, OutgoingImage } from './chat';
 import type { CodexReply } from './codex';
 import type { ReviewUndo, StudyLog } from './study';
 import type { TldrPage } from './tldr';
@@ -43,6 +43,10 @@ export type AppMessage =
       model?: string;
       effort?: string;
       context?: ChatContext;
+      /** Images attached to the latest turn (passed to `codex exec -i`). */
+      images?: OutgoingImage[];
+      /** Text files attached to the latest turn (inlined into the prompt). */
+      files?: OutgoingFile[];
     }
   | { type: 'chatCancel'; requestId: string }
   | { type: 'tldrFetch'; term: string }

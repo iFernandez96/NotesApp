@@ -6,12 +6,22 @@
  * readout, and drag-with-grid-snap.
  */
 import './style.css';
-import type { ChatContext, ChatMessage, ChatSession, ChatTurn, ChatUi } from '@/lib/chat';
+import type {
+  Attachment,
+  ChatContext,
+  ChatMessage,
+  ChatSession,
+  ChatTurn,
+  ChatUi,
+  OutgoingFile,
+  OutgoingImage,
+} from '@/lib/chat';
 import {
   DEFAULT_CHAT_UI,
   KNOWN_SLASH,
   SLASH_HELP,
   appendMessage,
+  attachmentKind,
   clampPanelSize,
   deleteSession,
   fromAnchoredPos,
@@ -41,6 +51,10 @@ import {
 import type { Settings } from '@/lib/types';
 
 const MARGIN = 16;
+const MAX_UPLOAD_IMAGE_BYTES = 6 * 1024 * 1024; // skip uploaded images bigger than this
+const MAX_FILE_TEXT_CHARS = 100_000; // cap inlined text-file contents
+const MAX_PAGE_IMAGES = 20; // cap when scraping the page
+const MIN_PAGE_IMAGE_PX = 40; // skip icons/spacers when scraping the page
 const GRID = 12; // snap + grid spacing (px)
 const GRID_PATCH = 200; // diameter (px) of the localized grid spotlight around the drag handle
 const SLOW_AFTER_MS = 4000; // show an elapsed-time hint once a reply takes this long
@@ -148,6 +162,61 @@ export default defineContentScript({
   },
 });
 
+/** A composed-but-not-yet-sent attachment: display metadata + its outgoing payload. */
+interface Pending {
+  meta: Attachment;
+  image?: OutgoingImage;
+  file?: OutgoingFile;
+}
+
+/** Read a File's bytes as base64 (no data: prefix). */
+function fileToBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] ?? '');
+    r.onerror = () => reject(r.error ?? new Error('read failed'));
+    r.readAsDataURL(file);
+  });
+}
+
+/** Heuristic: does this decoded text look like binary junk rather than real text? */
+function looksBinary(s: string): boolean {
+  if (!s) return false;
+  let bad = 0;
+  const n = Math.min(s.length, 2000);
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0 || c === 0xfffd) bad++;
+  }
+  return bad / n > 0.05;
+}
+
+const kindIcon = (k: Attachment['kind']) => (k === 'image' ? '🖼' : k === 'text' ? '📄' : '📎');
+
+/** Last path segment of a URL, for a human-readable attachment name. */
+function fileNameFromUrl(url: string): string {
+  if (url.startsWith('data:')) return 'pasted-image';
+  try {
+    const path = new URL(url, location.href).pathname;
+    const base = path.split('/').filter(Boolean).pop();
+    return base ? decodeURIComponent(base).slice(0, 60) : 'image';
+  } catch {
+    return 'image';
+  }
+}
+
+/** Guess an image MIME type from a URL's extension. */
+function mimeFromUrl(url: string): string {
+  const m = url.split('?')[0].split('#')[0].toLowerCase().match(/\.(png|jpe?g|webp|gif|bmp|svg)$/);
+  const ext = m?.[1];
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'bmp') return 'image/bmp';
+  return 'image/png';
+}
+
 /** The whole chat surface: bubble + panel, sessions, drag, sending. */
 class Widget {
   private root: HTMLElement;
@@ -172,6 +241,9 @@ class Widget {
   private ui: ChatUi = { ...DEFAULT_CHAT_UI };
   private pending: ChatSession | null = null;
   private pendingSelection = '';
+  private pendingAtts: Pending[] = [];
+  private attachEl!: HTMLInputElement;
+  private attBar!: HTMLElement;
   private busy = false;
   private busyStartedAt = 0;
   private busyTimer: ReturnType<typeof setInterval> | null = null;
@@ -335,9 +407,20 @@ class Widget {
         void this.onSubmit();
       }
     });
+    this.input.addEventListener('paste', (e) => this.onPaste(e));
 
     this.sendBtn = el('button', { className: 'send', type: 'button' }) as HTMLButtonElement;
     this.updateSendButton();
+
+    // Attachments: a hidden file picker + composer buttons + a chip bar.
+    this.attachEl = el('input', {
+      type: 'file',
+      multiple: true,
+      className: 'fileinput',
+      style: 'display:none',
+      onchange: () => void this.onFilesPicked(),
+    }) as HTMLInputElement;
+    this.attBar = el('div', { className: 'attbar', hidden: true });
 
     const head = el(
       'div',
@@ -360,7 +443,20 @@ class Widget {
       this.menu,
       el('div', { className: 'logwrap' }, this.logEl, this.jumpBtn),
       this.usageEl,
-      el('div', { className: 'inputrow' }, this.input, this.sendBtn),
+      el(
+        'div',
+        { className: 'composer' },
+        this.attBar,
+        el(
+          'div',
+          { className: 'inputrow' },
+          el('button', { className: 'ic', type: 'button', title: 'Attach files', onclick: () => this.attachEl.click() }, '📎'),
+          el('button', { className: 'ic', type: 'button', title: 'Attach all images on this page', onclick: () => void this.attachPageImages() }, '🖼'),
+          this.input,
+          this.sendBtn,
+          this.attachEl,
+        ),
+      ),
       this.resizeHandle,
     );
     this.applySize();
@@ -559,7 +655,21 @@ class Widget {
   }
 
   private renderMessage(m: ChatMessage, isLast: boolean): HTMLElement {
-    const body = m.role === 'assistant' ? renderRich(m.content) : el('div', { className: 'bubbletext' }, m.content);
+    const showBody = m.role === 'assistant' || m.content.trim().length > 0;
+    const body = showBody
+      ? m.role === 'assistant'
+        ? renderRich(m.content)
+        : el('div', { className: 'bubbletext' }, m.content)
+      : null;
+    const atts = m.attachments?.length
+      ? el(
+          'div',
+          { className: 'msgatts' },
+          ...m.attachments.map((a) =>
+            el('span', { className: 'attchip mini', title: `${a.name} · ${a.kind}` }, `${kindIcon(a.kind)} `, el('span', { className: 'attname' }, a.name)),
+          ),
+        )
+      : null;
     const actions = el(
       'div',
       { className: 'msgactions' },
@@ -575,7 +685,7 @@ class Widget {
         : null,
     );
     const cls = `msg ${m.role === 'user' ? 'user' : 'bot'}${m.error ? ' error' : ''}`;
-    return el('div', { className: cls }, body, actions);
+    return el('div', { className: cls }, body, atts, actions);
   }
 
   private renderUsage(): void {
@@ -742,10 +852,141 @@ class Widget {
     return ctx;
   }
 
+  /* ------------------------------ attachments ----------------------------- */
+
+  private renderAttBar(): void {
+    this.attBar.hidden = this.pendingAtts.length === 0;
+    this.attBar.replaceChildren(
+      ...this.pendingAtts.map((p) =>
+        el(
+          'span',
+          { className: 'attchip', title: `${p.meta.name} · ${p.meta.kind}` },
+          `${kindIcon(p.meta.kind)} `,
+          el('span', { className: 'attname' }, p.meta.name),
+          el(
+            'button',
+            {
+              className: 'attx',
+              type: 'button',
+              title: 'Remove',
+              onclick: () => {
+                this.pendingAtts = this.pendingAtts.filter((x) => x !== p);
+                this.renderAttBar();
+              },
+            },
+            '✕',
+          ),
+        ),
+      ),
+    );
+  }
+
+  private async onFilesPicked(): Promise<void> {
+    const files = Array.from(this.attachEl.files ?? []);
+    this.attachEl.value = '';
+    for (const f of files) await this.addFile(f);
+    this.renderAttBar();
+    this.input.focus();
+  }
+
+  private onPaste(e: ClipboardEvent): void {
+    const imgs = Array.from(e.clipboardData?.items ?? []).filter(
+      (it) => it.kind === 'file' && it.type.startsWith('image/'),
+    );
+    if (!imgs.length) return;
+    e.preventDefault();
+    for (const it of imgs) {
+      const f = it.getAsFile();
+      if (f) void this.addFile(f).then(() => this.renderAttBar());
+    }
+  }
+
+  private async addFile(file: File): Promise<void> {
+    const kind = attachmentKind(file.type, file.name);
+    const mimeType = file.type || 'application/octet-stream';
+    const base: Attachment = { id: uuid(), name: file.name || 'file', mimeType, kind, size: file.size, source: 'upload' };
+    if (kind === 'image') {
+      if (file.size > MAX_UPLOAD_IMAGE_BYTES) {
+        this.systemNote(`Skipped "${base.name}" — image over ${Math.round(MAX_UPLOAD_IMAGE_BYTES / 1024 / 1024)}MB.`);
+        return;
+      }
+      const dataBase64 = await fileToBase64(file);
+      this.pendingAtts.push({ meta: base, image: { name: base.name, mimeType, dataBase64 } });
+      return;
+    }
+    const content = await file.text().catch(() => '');
+    if (content && !looksBinary(content)) {
+      this.pendingAtts.push({
+        meta: { ...base, kind: 'text' },
+        file: { name: base.name, content: content.slice(0, MAX_FILE_TEXT_CHARS) },
+      });
+    } else {
+      this.systemNote(`Attached "${base.name}" by name only — Codex can't read that file type here (images and text files work).`);
+      this.pendingAtts.push({ meta: { ...base, kind: 'other' } });
+    }
+  }
+
+  /** Scrape every reasonably-sized <img> off the page and queue them as attachments. */
+  private async attachPageImages(): Promise<void> {
+    this.setMinimized(false);
+    const found = await this.collectPageImages();
+    if (!found.length) {
+      this.systemNote('No suitable images found on this page.');
+      return;
+    }
+    this.pendingAtts.push(...found);
+    this.renderAttBar();
+    this.systemNote(`Attached ${found.length} image${found.length === 1 ? '' : 's'} from this page. Ask away.`);
+    this.input.focus();
+  }
+
+  private async collectPageImages(): Promise<Pending[]> {
+    const seen = new Set<string>();
+    const out: Pending[] = [];
+    for (const img of Array.from(document.images)) {
+      if (out.length >= MAX_PAGE_IMAGES) break;
+      const src = img.currentSrc || img.src;
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w && h && (w < MIN_PAGE_IMAGE_PX || h < MIN_PAGE_IMAGE_PX)) continue;
+      try {
+        const p = await this.pageImageToPending(src);
+        if (p) out.push(p);
+      } catch (err) {
+        void log.debug('page image skipped', src, err);
+      }
+    }
+    return out;
+  }
+
+  private async pageImageToPending(src: string): Promise<Pending | null> {
+    const name = fileNameFromUrl(src);
+    if (src.startsWith('data:')) {
+      const comma = src.indexOf(',');
+      if (comma === -1) return null;
+      const header = src.slice(5, comma);
+      const mimeType = header.split(';')[0] || 'image/png';
+      const isB64 = /;base64/i.test(header);
+      const dataBase64 = isB64 ? src.slice(comma + 1) : btoa(decodeURIComponent(src.slice(comma + 1)));
+      const size = Math.floor((dataBase64.length * 3) / 4);
+      return { meta: { id: uuid(), name, mimeType, kind: 'image', size, source: 'page' }, image: { name, mimeType, dataBase64 } };
+    }
+    if (src.startsWith('blob:')) {
+      const blob = await (await fetch(src)).blob();
+      const mimeType = blob.type || 'image/png';
+      const dataBase64 = await fileToBase64(blob);
+      return { meta: { id: uuid(), name, mimeType, kind: 'image', size: blob.size, source: 'page' }, image: { name, mimeType, dataBase64 } };
+    }
+    // http(s): hand the URL to the bridge to download (no browser CORS, tiny payload).
+    const mimeType = mimeFromUrl(src);
+    return { meta: { id: uuid(), name, mimeType, kind: 'image', size: 0, source: 'page' }, image: { name, mimeType, url: src } };
+  }
+
   private async onSubmit(): Promise<void> {
     if (this.busy) return;
     const raw = this.input.value.trim();
-    if (!raw) return;
 
     const slash = parseSlash(raw);
     if (slash) {
@@ -755,21 +996,32 @@ class Widget {
       return;
     }
 
+    if (!raw && this.pendingAtts.length === 0) return; // nothing to send
+
     this.input.value = '';
     this.autosize();
     await this.ask(raw);
   }
 
   private async ask(text: string): Promise<void> {
+    // Snapshot + clear the composed attachments; they belong to this one turn.
+    const atts = this.pendingAtts;
+    this.pendingAtts = [];
+    this.renderAttBar();
+
     let s = this.activeSession();
-    s = appendMessage(s, makeMessage('user', text, Date.now(), uuid()));
+    const um = makeMessage('user', text, Date.now(), uuid());
+    if (atts.length) um.attachments = atts.map((a) => a.meta);
+    s = appendMessage(s, um);
     this.sessions = upsertSession(this.sessions, s);
     this.ui = { ...this.ui, activeId: s.id };
     this.pending = null;
     await Promise.all([this.persistChats(), this.persistUi()]);
     this.renderHeader();
     this.nearBottom = true; // the user's own message — always show it
-    await this.sendAndAppend(s, toTurns(s.messages));
+    const images = atts.map((a) => a.image).filter((x): x is OutgoingImage => !!x);
+    const files = atts.map((a) => a.file).filter((x): x is OutgoingFile => !!x);
+    await this.sendAndAppend(s, toTurns(s.messages), images, files);
   }
 
   /** Resend the same turns that produced a failed reply, in place of it. */
@@ -821,7 +1073,12 @@ class Widget {
    * note) to it. Shared by ask/retry/regenerate so Stop, the busy clock, and
    * error handling stay in one place.
    */
-  private async sendAndAppend(session: ChatSession, turns: ChatTurn[]): Promise<void> {
+  private async sendAndAppend(
+    session: ChatSession,
+    turns: ChatTurn[],
+    images?: OutgoingImage[],
+    files?: OutgoingFile[],
+  ): Promise<void> {
     this.busy = true;
     this.updateSendButton();
     this.startBusyClock();
@@ -838,6 +1095,8 @@ class Widget {
         model: session.model,
         effort: session.effort,
         context,
+        images: images?.length ? images : undefined,
+        files: files?.length ? files : undefined,
       });
       this.pendingSelection = '';
       this.lastReply = reply;
@@ -939,6 +1198,9 @@ class Widget {
         return;
       case 'compact':
         await this.compact();
+        return;
+      case 'images':
+        await this.attachPageImages();
         return;
       default:
         this.systemNote(
