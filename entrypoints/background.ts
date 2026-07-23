@@ -1,6 +1,6 @@
 import { askQuestion, autofillTerm, explainSelection, listModels } from '@/lib/ai';
 import { buildChatPrompt } from '@/lib/chat';
-import { chatCodex, pingCodex } from '@/lib/codex';
+import { chatCodex, listCodexModels, pingCodex } from '@/lib/codex';
 import { mergeCards, mergeNotes } from '@/lib/backup';
 import { createLogger } from '@/lib/log';
 import type { AllData, AppMessage, OverlayMessage, Result } from '@/lib/messages';
@@ -326,6 +326,8 @@ async function handle(message: AppMessage): Promise<unknown> {
       return listModels(await loadSettings());
     case 'codexPing':
       return pingCodex(await loadSettings());
+    case 'codexListModels':
+      return listCodexModels(await loadSettings());
     case 'chatSend': {
       const settings = await loadSettings();
       const prompt = buildChatPrompt(message.turns, message.context);

@@ -35,6 +35,7 @@ export type AppMessage =
   | { type: 'aiAsk'; question: string }
   | { type: 'aiListModels' }
   | { type: 'codexPing' }
+  | { type: 'codexListModels' }
   | {
       type: 'chatSend';
       requestId: string;

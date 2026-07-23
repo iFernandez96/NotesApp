@@ -12,21 +12,33 @@ const log = createLogger('codex');
 /** Must match the `name` field in the installed host manifest. */
 export const HOST_NAME = 'com.ifernandez96.codex_bridge';
 
-/** What the host sends back. `text` for plain mode, `raw` (JSONL) for json mode. */
+/** One entry from `codex debug models`, trimmed to what the UI needs. */
+export interface CodexModelInfo {
+  slug: string;
+  name: string;
+  defaultEffort?: string;
+  efforts: string[];
+}
+
+/** What the host sends back. `text` for plain mode, `raw` (JSONL) for json mode, `models` for a catalog request. */
 interface HostReply {
   ok: boolean;
   text?: string;
   raw?: string;
+  models?: CodexModelInfo[];
   error?: string;
 }
 
 interface HostRequest {
-  prompt: string;
+  /** Omitted only for a listModels request. */
+  prompt?: string;
   model?: string;
   /** Reasoning effort override (codex's `model_reasoning_effort`); blank/absent means the user's own ~/.codex/config.toml default. */
   effort?: string;
   /** Ask the host to run `codex exec --json` and return the raw event stream. */
   json?: boolean;
+  /** Ask the host to run `codex debug models` and return the catalog instead of a chat reply. */
+  listModels?: boolean;
   /** Ask the host to write a verbose trace to its own log file (see the README). */
   debug?: boolean;
   /** Manual override for the `codex` binary path; blank/absent means auto-detect. */
@@ -54,9 +66,9 @@ function connectHost(payload: HostRequest, signal?: AbortSignal): Promise<HostRe
     void log.debug(
       'connect',
       HOST_NAME,
-      `model=${payload.model ?? '(default)'}`,
+      payload.listModels ? 'listModels' : `model=${payload.model ?? '(default)'}`,
       `json=${!!payload.json}`,
-      `promptLen=${payload.prompt.length}`,
+      `promptLen=${payload.prompt?.length ?? 0}`,
     );
     let port: ReturnType<typeof browser.runtime.connectNative>;
     try {
@@ -118,6 +130,18 @@ function connectHost(payload: HostRequest, signal?: AbortSignal): Promise<HostRe
 
     port.postMessage(payload);
   });
+}
+
+/**
+ * List the models `codex debug models` reports (filtered to user-selectable
+ * ones) — backs both the Settings model dropdown and `/model` with no
+ * argument in the chat widget.
+ */
+export async function listCodexModels(settings: Settings): Promise<CodexModelInfo[]> {
+  const debug = await isDebugEnabled();
+  const codexPath = settings.codexPath.trim() || undefined;
+  const reply = await connectHost({ listModels: true, debug, codexPath });
+  return reply.models ?? [];
 }
 
 /**

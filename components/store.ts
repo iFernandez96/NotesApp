@@ -3,6 +3,7 @@
  * storage watch. Writes go through the background worker; the local cache is
  * updated optimistically from the response.
  */
+import type { CodexModelInfo } from '@/lib/codex';
 import { sendMessage } from '@/lib/messages';
 import type { AiDraft, AllData, TldrPage } from '@/lib/messages';
 import { watchCards, watchNotes, watchSettings, watchStudyLog } from '@/lib/storage';
@@ -217,6 +218,10 @@ export class Store {
 
   codexPing(): Promise<string> {
     return sendMessage<string>({ type: 'codexPing' });
+  }
+
+  codexListModels(): Promise<CodexModelInfo[]> {
+    return sendMessage<CodexModelInfo[]>({ type: 'codexListModels' });
   }
 
   async importData(notes: Note[], cards: CardState[]): Promise<void> {

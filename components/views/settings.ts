@@ -40,9 +40,14 @@ export function renderSettings(root: HTMLElement, store: Store): void {
     list: 'model-options',
     style: 'flex:1; min-width:0;',
   }) as HTMLInputElement;
+  const modelHint = h(
+    'span',
+    { className: 'hint' },
+    'Load models to pick from what your key can use, or type one. Small/cheap models work well for this.',
+  ) as HTMLSpanElement;
 
-  const fillModelList = (ids: string[]) => {
-    modelList.replaceChildren(...ids.map((id) => h('option', { value: id })));
+  const fillModelList = (entries: { id: string; label?: string }[]) => {
+    modelList.replaceChildren(...entries.map((e) => h('option', { value: e.id, label: e.label })));
   };
 
   const loadModels = h(
@@ -54,10 +59,22 @@ export function renderSettings(root: HTMLElement, store: Store): void {
         // Same busy-spinner language as every other async button in the app
         btn.classList.add('busy');
         try {
-          const ids = await store.aiListModels();
-          fillModelList(ids);
-          model.focus();
-          toast(`${ids.length} models available`);
+          if (authSelect.value === 'codex') {
+            const models = await store.codexListModels();
+            fillModelList(
+              models.map((m) => ({
+                id: m.slug,
+                label: m.defaultEffort ? `${m.name} — default ${m.defaultEffort}` : m.name,
+              })),
+            );
+            model.focus();
+            toast(`${models.length} models available`);
+          } else {
+            const ids = await store.aiListModels();
+            fillModelList(ids.map((id) => ({ id })));
+            model.focus();
+            toast(`${ids.length} models available`);
+          }
         } catch (err) {
           toast(err instanceof Error ? err.message : 'Could not load models', 'err');
         } finally {
@@ -134,12 +151,13 @@ export function renderSettings(root: HTMLElement, store: Store): void {
     ),
   );
 
-  // The model picker's "Load models" needs the API, so it's API-key only.
   const applyMode = (mode: string) => {
     const codex = mode === 'codex';
     keyField.style.display = codex ? 'none' : '';
     codexField.style.display = codex ? '' : 'none';
-    loadModels.style.display = codex ? 'none' : '';
+    modelHint.textContent = codex
+      ? 'Load models to pick from what your Codex CLI reports, or type a model slug.'
+      : 'Load models to pick from what your key can use, or type one. Small/cheap models work well for this.';
   };
   authSelect.onchange = () => applyMode(authSelect.value);
 
@@ -209,7 +227,7 @@ export function renderSettings(root: HTMLElement, store: Store): void {
         h('label', {}, 'Model'),
         h('div', { className: 'row', style: 'display:flex; gap:8px; align-items:stretch;' }, model, loadModels),
         modelList,
-        h('span', { className: 'hint' }, 'Load models to pick from what your key can use, or type one. Small/cheap models work well for this.'),
+        modelHint,
       ),
       h(
         'div',
@@ -282,7 +300,10 @@ export function renderSettings(root: HTMLElement, store: Store): void {
   // listModels needs the API). Quiet on failure; the Load models button
   // surfaces errors when clicked deliberately.
   if (settings.authMode === 'apikey' && settings.openaiKey) {
-    void store.aiListModels().then(fillModelList).catch(() => {});
+    void store
+      .aiListModels()
+      .then((ids) => fillModelList(ids.map((id) => ({ id }))))
+      .catch(() => {});
   }
 }
 

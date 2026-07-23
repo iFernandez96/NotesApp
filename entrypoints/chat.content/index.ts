@@ -24,7 +24,7 @@ import {
   toTurns,
   upsertSession,
 } from '@/lib/chat';
-import type { CodexReply } from '@/lib/codex';
+import type { CodexModelInfo, CodexReply } from '@/lib/codex';
 import { createLogger } from '@/lib/log';
 import type { OverlayMessage } from '@/lib/messages';
 import { sendMessage } from '@/lib/messages';
@@ -890,6 +890,7 @@ class Widget {
         const s = this.activeSession();
         if (!arg) {
           this.systemNote(`Model: ${s.model || '(account default)'}. Set with /model <name>.`);
+          await this.listModels();
           return;
         }
         const next = { ...s, model: arg, updatedAt: Date.now() };
@@ -950,6 +951,23 @@ class Widget {
   private systemNote(text: string): void {
     this.logEl.append(el('div', { className: 'msg note' }, el('div', { className: 'bubbletext' }, text)));
     this.scrollLog();
+  }
+
+  /** Fetch and show the full Codex model catalog (`/model` with no argument). */
+  private async listModels(): Promise<void> {
+    let models: CodexModelInfo[];
+    try {
+      models = await sendMessage<CodexModelInfo[]>({ type: 'codexListModels' });
+    } catch (err) {
+      this.systemNote(`Could not list available models: ${err instanceof Error ? err.message : 'unknown error'}`);
+      return;
+    }
+    if (!models.length) {
+      this.systemNote('No models reported.');
+      return;
+    }
+    const lines = models.map((m) => `${m.slug} — ${m.name}${m.defaultEffort ? ` (default effort: ${m.defaultEffort})` : ''}`);
+    this.systemNote(`Available models (/model <slug> to switch):\n${lines.join('\n')}`);
   }
 
   private async compact(): Promise<void> {

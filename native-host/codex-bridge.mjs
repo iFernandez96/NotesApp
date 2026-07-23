@@ -13,8 +13,10 @@
  * answers ride the user's ChatGPT subscription. Register it with install.mjs.
  *
  * Request : { "prompt": string, "model"?: string, "effort"?: string, "json"?: boolean, "debug"?: boolean }
+ *         | { "listModels": true, "debug"?: boolean }   (runs `codex debug models` instead)
  * Response: { "ok": true, "text": string }        (plain mode)
  *         | { "ok": true, "raw": string }         (json mode: codex exec --json stream)
+ *         | { "ok": true, "models": Array<{ slug, name, defaultEffort?, efforts: string[] }> }
  *         | { "ok": false, "error": string }
  *
  * This process is invisible to the browser's devtools — there's no console to
@@ -209,7 +211,80 @@ function runCodex(prompt, model, effort, json, debug, codexPathOverride) {
   });
 }
 
+/**
+ * `codex debug models` prints the full model catalog as JSON (includes
+ * system-prompt-sized `base_instructions` per model) — trim it down to just
+ * what the UI needs, and drop anything not meant to be user-selectable
+ * (visibility other than "list", e.g. internal-only models).
+ */
+function listModels(codexPathOverride, debug) {
+  return new Promise((resolve) => {
+    const codexPath = codexPathOverride || resolveCodexPath();
+    if (!codexPath) {
+      resolve({ ok: false, error: 'codex not found on PATH, and not found via your login shell either.' });
+      return;
+    }
+    if (debug) log(`spawn: ${codexPath} debug models`);
+
+    let child;
+    try {
+      child = spawn(codexPath, ['debug', 'models'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      log(`FATAL spawn threw: ${err.message}`);
+      resolve({ ok: false, error: `Could not launch codex: ${err.message}` });
+      return;
+    }
+
+    let out = '';
+    let errOut = '';
+    child.stdout.on('data', (d) => (out += d.toString('utf8')));
+    child.stderr.on('data', (d) => (errOut += d.toString('utf8')));
+
+    child.on('error', (err) => {
+      log(`FATAL child error: code=${err.code ?? '(none)'} ${err.message}`);
+      resolve({
+        ok: false,
+        error:
+          err.code === 'ENOENT'
+            ? 'codex not found on PATH. Install the Codex CLI and run `codex login`.'
+            : `codex failed to start: ${err.message}`,
+      });
+    });
+
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const detail = errOut.trim() || `codex exited with code ${code}`;
+        log(`FAILED: debug models exit=${code} detail=${detail.slice(0, 1000)}`);
+        resolve({ ok: false, error: detail });
+        return;
+      }
+      try {
+        const catalog = JSON.parse(out);
+        const models = (catalog.models ?? [])
+          .filter((m) => m.visibility === 'list')
+          .map((m) => ({
+            slug: m.slug,
+            name: m.display_name || m.slug,
+            defaultEffort: m.default_reasoning_level,
+            efforts: (m.supported_reasoning_levels ?? []).map((r) => r.effort),
+          }));
+        if (debug) log(`debug models: ${models.length} listable`);
+        resolve({ ok: true, models });
+      } catch (err) {
+        log(`FAILED: could not parse model catalog: ${err.message}`);
+        resolve({ ok: false, error: `Could not parse model catalog: ${err.message}` });
+      }
+    });
+  });
+}
+
 readFrames(process.stdin, async (msg) => {
+  if (msg && msg.listModels === true) {
+    const debug = msg.debug === true;
+    const codexPathOverride = typeof msg.codexPath === 'string' && msg.codexPath.trim() ? msg.codexPath.trim() : undefined;
+    send(await listModels(codexPathOverride, debug));
+    return;
+  }
   if (!msg || typeof msg.prompt !== 'string' || !msg.prompt.trim()) {
     log('FAILED: empty or malformed prompt from extension');
     send({ ok: false, error: 'Bridge received an empty prompt.' });
