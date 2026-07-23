@@ -1,6 +1,7 @@
 import { h, inField, timeAgo, toast, viewKeys } from '@/components/dom';
 import type { Store } from '@/components/store';
 import { parseBackup, serializeBackup } from '@/lib/backup';
+import { clearDebugLog, isDebugEnabled, readDebugLog, setDebugEnabled } from '@/lib/log';
 import { allTags } from '@/lib/notes';
 import { loadLastExport, saveLastExport } from '@/lib/storage';
 import { DEFAULT_SETTINGS } from '@/lib/types';
@@ -250,6 +251,7 @@ export function renderSettings(root: HTMLElement, store: Store): void {
         'Backup is a JSON file with your notes and study progress. Your API key is not included. Import merges: nothing local is deleted, newer copies of a note win.',
       ),
       ...tagRenameSection(store),
+      ...debugSection(),
   );
   root.append(view);
   applyMode(settings.authMode); // start with the right fields shown/hidden
@@ -314,6 +316,66 @@ function chatHiddenHostsSection(store: Store): (HTMLElement | null)[] {
   paint();
 
   return [list];
+}
+
+/**
+ * Debug logging: off by default. When on, background/content-script activity
+ * (message dispatch, the native-messaging port lifecycle) is kept in a capped
+ * ring buffer here, on top of always going to the console. The native host
+ * (native-host/codex-bridge.mjs) is a separate process the browser can't show
+ * logs for — it keeps its own file at ~/.cache/linux-notes/codex-bridge.log.
+ */
+function debugSection(): (HTMLElement | null)[] {
+  const toggle = h('input', { type: 'checkbox' }) as HTMLInputElement;
+  void isDebugEnabled().then((v) => {
+    toggle.checked = v;
+  });
+  toggle.onchange = () => void setDebugEnabled(toggle.checked);
+
+  const copyLog = h(
+    'button',
+    {
+      className: 'btn ghost',
+      onclick: async () => {
+        const text = await readDebugLog();
+        if (!text) {
+          toast('Log is empty', 'err');
+          return;
+        }
+        await navigator.clipboard.writeText(text);
+        toast('Debug log copied to clipboard');
+      },
+    },
+    'Copy debug log',
+  );
+
+  const clearLog = h(
+    'button',
+    {
+      className: 'btn ghost',
+      onclick: async () => {
+        await clearDebugLog();
+        toast('Debug log cleared');
+      },
+    },
+    'Clear',
+  );
+
+  return [
+    h('div', { className: 'seclabel' }, 'Debug'),
+    h(
+      'label',
+      { className: 'field', style: 'flex-direction:row; align-items:center; gap:8px;' },
+      toggle,
+      h('span', {}, 'Debug logging'),
+    ),
+    h('div', { className: 'btnrow', style: 'align-items:center;' }, copyLog, clearLog),
+    h(
+      'span',
+      { className: 'hint' },
+      'Captures background and chat-widget activity to help track down "it just doesn\'t work" issues. Errors are always captured even when this is off. The Codex CLI bridge runs as a separate process outside the browser — its own trace is at ~/.cache/linux-notes/codex-bridge.log, written whenever this is on.',
+    ),
+  ];
 }
 
 /** Tag housekeeping: rename "net" to "networking" everywhere at once. */

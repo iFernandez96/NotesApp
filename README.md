@@ -123,6 +123,18 @@ Once Codex is set up (above), a draggable chat bubble sits in the bottom-right c
 - **Usage readout.** A row of chips shows context-window use and your 5-hour / weekly rate-limit usage — best-effort: it displays whatever your installed `codex` reports, and quietly omits anything it doesn't.
 - **Hiding it.** Use the panel menu's **Hide on this site**, or turn the bubble off everywhere in **Settings → Chat widget**. Re-enable a site from the hidden-sites list in Settings.
 
+## Debug logging
+
+Off by default. Flip **Settings → Debug** to capture background and chat-widget activity (message dispatch, the native-messaging port lifecycle) into a capped log you can copy straight from Settings — useful when something "just doesn't work" and you don't want to go hunting through devtools yourself. Errors are always captured, flag or not; the toggle only adds routine/success-path detail.
+
+The Codex CLI bridge (`native-host/codex-bridge.mjs`) runs as its own process outside the browser, so it can't reach that in-extension log — it keeps its own trace at `~/.cache/linux-notes/codex-bridge.log`, written whenever a request carries the debug flag (i.e. whenever Settings → Debug is on). Fatal failures there (codex not found, non-zero exit) are always logged regardless.
+
+If the extension seems installed but not doing anything at all, that's usually not something in-extension logging will catch — it means the browser never ran your code in the first place. Check:
+
+- **Chrome/Chromium**: `chrome://extensions` — is it enabled, and does it show an error?
+- **Firefox/Zen**: `about:addons` — same check; unsigned extensions on release channels can silently disable themselves.
+- The **Browser Console** (`Ctrl+Shift+J` on Firefox/Zen) shows manifest- and loading-level errors that never reach this extension's own logging.
+
 ## Where your data lives
 
 Everything is in `browser.storage.local`. Local only, no sync, no accounts. If you uninstall the extension, your notes go with it.

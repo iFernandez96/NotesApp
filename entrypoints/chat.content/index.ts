@@ -21,6 +21,7 @@ import {
   upsertSession,
 } from '@/lib/chat';
 import type { CodexReply } from '@/lib/codex';
+import { createLogger } from '@/lib/log';
 import type { OverlayMessage } from '@/lib/messages';
 import { sendMessage } from '@/lib/messages';
 import {
@@ -37,6 +38,7 @@ import type { Settings } from '@/lib/types';
 
 const MARGIN = 16;
 const GRID = 24; // snap + grid spacing (px)
+const log = createLogger('chat-widget');
 const uuid = () => crypto.randomUUID();
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const host = () => location.hostname;
@@ -63,6 +65,17 @@ export default defineContentScript({
   cssInjectionMode: 'ui',
 
   async main(ctx) {
+    // The widget renders via a Shadow DOM UI the browser assembles for us —
+    // if that (or Widget.init) throws, the bubble just never appears, with
+    // nothing visible to the user beyond a console error in this tab's
+    // devtools. Log it explicitly so Settings > Copy debug log can surface it.
+    window.addEventListener('error', (e) => {
+      void log.error('uncaught error', e.message, `${e.filename}:${e.lineno}`);
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      void log.error('unhandled rejection', e.reason);
+    });
+
     let ui: Awaited<ReturnType<typeof createShadowRootUi<void>>> | null = null;
     let widget: Widget | null = null;
     let mounting = false;
@@ -77,10 +90,14 @@ export default defineContentScript({
           anchor: 'body',
           onMount(container) {
             widget = new Widget(container);
-            void widget.init();
+            void widget.init().catch((err) => void log.error('Widget.init failed', err));
           },
         });
         ui.mount();
+        void log.debug('mounted on', host());
+      } catch (err) {
+        void log.error('mount failed', err);
+        throw err;
       } finally {
         mounting = false;
       }
@@ -494,6 +511,7 @@ class Widget {
       this.sessions = upsertSession(this.sessions, next);
       await this.persistChats();
     } catch (err) {
+      void log.error('chatSend failed', err);
       const cur = this.sessions.find((x) => x.id === s.id) ?? s;
       const msg = err instanceof Error ? err.message : 'Request failed';
       this.sessions = upsertSession(
@@ -598,6 +616,7 @@ class Widget {
       this.sessions = upsertSession(this.sessions, compacted);
       await this.persistChats();
     } catch (err) {
+      void log.error('compact failed', err);
       this.systemNote(err instanceof Error ? err.message : 'Compact failed');
     } finally {
       this.busy = false;

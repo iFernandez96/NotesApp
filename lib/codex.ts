@@ -4,7 +4,10 @@
  * browser launches on demand and shells out to `codex exec`. Only ever invoked
  * from the background worker. See README "Use your ChatGPT subscription".
  */
+import { createLogger, isDebugEnabled } from './log';
 import type { Settings } from './types';
+
+const log = createLogger('codex');
 
 /** Must match the `name` field in the installed host manifest. */
 export const HOST_NAME = 'com.ifernandez96.codex_bridge';
@@ -22,6 +25,8 @@ interface HostRequest {
   model?: string;
   /** Ask the host to run `codex exec --json` and return the raw event stream. */
   json?: boolean;
+  /** Ask the host to write a verbose trace to its own log file (see the README). */
+  debug?: boolean;
 }
 
 /**
@@ -31,10 +36,21 @@ interface HostRequest {
  */
 function connectHost(payload: HostRequest): Promise<HostReply> {
   return new Promise<HostReply>((resolve, reject) => {
+    void log.debug(
+      'connect',
+      HOST_NAME,
+      `model=${payload.model ?? '(default)'}`,
+      `json=${!!payload.json}`,
+      `promptLen=${payload.prompt.length}`,
+    );
     let port: ReturnType<typeof browser.runtime.connectNative>;
     try {
       port = browser.runtime.connectNative(HOST_NAME);
     } catch (err) {
+      // Most common cause: the native-messaging host manifest isn't
+      // installed, or is installed for a different extension id than the
+      // one currently loaded (see native-host/install.mjs).
+      void log.error('connectNative threw', err);
       reject(new Error(hostError(err instanceof Error ? err.message : String(err))));
       return;
     }
@@ -52,14 +68,20 @@ function connectHost(payload: HostRequest): Promise<HostReply> {
     };
 
     port.onMessage.addListener((msg: HostReply) => {
-      if (msg && msg.ok) finish(() => resolve(msg));
-      else finish(() => reject(new Error(msg?.error || 'Codex bridge returned an empty response')));
+      if (msg && msg.ok) {
+        void log.debug('reply ok', msg.text ? `textLen=${msg.text.length}` : `rawLen=${msg.raw?.length ?? 0}`);
+        finish(() => resolve(msg));
+      } else {
+        void log.error('reply error', msg?.error);
+        finish(() => reject(new Error(msg?.error || 'Codex bridge returned an empty response')));
+      }
     });
 
     port.onDisconnect.addListener(() => {
       // Fires on a missing/broken host, or after we disconnect ourselves (a
       // no-op once settled). runtime.lastError carries the reason on failure.
       const reason = browser.runtime.lastError?.message;
+      if (!settled) void log.error('disconnected before a reply arrived', reason);
       finish(() => reject(new Error(hostError(reason))));
     });
 
@@ -73,7 +95,8 @@ function connectHost(payload: HostRequest): Promise<HostReply> {
  */
 export async function callCodex(settings: Settings, prompt: string): Promise<string> {
   const model = settings.model.trim();
-  const reply = await connectHost({ prompt, model: model || undefined });
+  const debug = await isDebugEnabled();
+  const reply = await connectHost({ prompt, model: model || undefined, debug });
   if (typeof reply.text === 'string' && reply.text.trim()) return reply.text;
   if (typeof reply.raw === 'string') {
     const parsed = parseCodexReply(reply.raw);
@@ -93,7 +116,8 @@ export async function chatCodex(
   model?: string,
 ): Promise<CodexReply> {
   const m = (model ?? settings.model).trim();
-  const reply = await connectHost({ prompt, model: m || undefined, json: true });
+  const debug = await isDebugEnabled();
+  const reply = await connectHost({ prompt, model: m || undefined, json: true, debug });
   const raw = typeof reply.raw === 'string' ? reply.raw : reply.text ?? '';
   const parsed = parseCodexReply(raw);
   if (!parsed.text) throw new Error('Codex returned an empty response');

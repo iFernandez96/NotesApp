@@ -3,16 +3,26 @@
  * Renders in a Shadow DOM so page CSS can't touch it.
  */
 import './style.css';
+import { createLogger } from '@/lib/log';
 import type { AiDraft, AllData, AppMessage, OverlayMessage } from '@/lib/messages';
 import { sendMessage } from '@/lib/messages';
 import { allTags, findAppendTarget } from '@/lib/notes';
 import type { Note } from '@/lib/types';
+
+const log = createLogger('capture-widget');
 
 export default defineContentScript({
   matches: ['<all_urls>'],
   cssInjectionMode: 'ui',
 
   async main(ctx) {
+    window.addEventListener('error', (e) => {
+      void log.error('uncaught error', e.message, `${e.filename}:${e.lineno}`);
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      void log.error('unhandled rejection', e.reason);
+    });
+
     let ui: Awaited<ReturnType<typeof createShadowRootUi<void>>> | null = null;
     let opening = false;
 
@@ -249,6 +259,7 @@ function buildForm(container: HTMLElement, selection: string, removeUi: () => vo
         updateMode();
         saveDraft(); // programmatic fills fire no input events
       } catch (err) {
+        void log.error('AI fill failed', err);
         setStatus(err instanceof Error ? err.message : 'AI request failed', 'err');
       } finally {
         aiBtn.classList.remove('busy');
@@ -331,6 +342,7 @@ function buildForm(container: HTMLElement, selection: string, removeUi: () => vo
       setTimeout(close, 450);
       // Stay locked on success; the overlay is about to close
     } catch (err) {
+      void log.error('save failed', err);
       setStatus(err instanceof Error ? err.message : 'Save failed', 'err');
       saving = false;
     }

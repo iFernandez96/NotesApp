@@ -2,6 +2,7 @@ import { askQuestion, autofillTerm, explainSelection, listModels } from '@/lib/a
 import { buildChatPrompt } from '@/lib/chat';
 import { chatCodex, pingCodex } from '@/lib/codex';
 import { mergeCards, mergeNotes } from '@/lib/backup';
+import { createLogger } from '@/lib/log';
 import type { AllData, AppMessage, OverlayMessage, Result } from '@/lib/messages';
 import { appendEntry, createEntry, createNote, renameTag } from '@/lib/notes';
 import { parseTldr } from '@/lib/tldr';
@@ -29,8 +30,23 @@ import {
   unsuspendAll,
 } from '@/lib/study';
 
+const log = createLogger('background');
+
 export default defineBackground(() => {
+  // Catches anything that escapes a handler's own try/catch — the last line
+  // of defense for silent failures (e.g. the extension "installs but nothing
+  // works", with the real cause otherwise invisible outside devtools).
+  self.addEventListener('error', (e) => {
+    void log.error('uncaught error', e.message, `${e.filename}:${e.lineno}`);
+  });
+  self.addEventListener('unhandledrejection', (e) => {
+    void log.error('unhandled rejection', e.reason);
+  });
+
+  void log.info('background started', navigator.userAgent);
+
   browser.runtime.onInstalled.addListener((details) => {
+    void log.info('onInstalled', details.reason);
     browser.contextMenus.create({
       id: 'linux-notes-capture',
       title: 'Add to Linux Notes',
@@ -60,11 +76,13 @@ export default defineBackground(() => {
     if (info.menuItemId === 'linux-notes-capture' && tab?.id != null) {
       void openOverlay(tab, info.selectionText ?? '');
     } else if (info.menuItemId === 'linux-notes-chat' && tab?.id != null) {
-      // Ask the on-page chat widget to open with the selection. Silent if the
-      // page can't host a content script (e.g. browser-internal pages).
+      // Ask the on-page chat widget to open with the selection. Fails
+      // silently to the user if the page can't host a content script (e.g.
+      // browser-internal pages) — still worth logging, since the same error
+      // shows up if the chat content script never registered at all.
       void browser.tabs
         .sendMessage(tab.id, { type: 'openChat', selection: info.selectionText ?? '' })
-        .catch(() => {});
+        .catch((err: unknown) => void log.error('openChat send failed', err));
     }
   });
 
@@ -75,14 +93,20 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onMessage.addListener((message: AppMessage, _sender, sendResponse) => {
+    const startedAt = Date.now();
+    void log.debug('message', message.type);
     dispatch(message)
-      .then((data) => sendResponse({ ok: true, data } satisfies Result<unknown>))
-      .catch((err: unknown) =>
+      .then((data) => {
+        void log.debug('message ok', message.type, `${Date.now() - startedAt}ms`);
+        sendResponse({ ok: true, data } satisfies Result<unknown>);
+      })
+      .catch((err: unknown) => {
+        void log.error('message failed', message.type, err);
         sendResponse({
           ok: false,
           error: err instanceof Error ? err.message : String(err),
-        } satisfies Result<never>),
-      );
+        } satisfies Result<never>);
+      });
     return true; // async response
   });
 });
@@ -91,9 +115,10 @@ async function openOverlay(tab: { id?: number; url?: string; title?: string }, s
   const message: OverlayMessage = { type: 'toggleOverlay', selection };
   try {
     await browser.tabs.sendMessage(tab.id!, message);
-  } catch {
+  } catch (err) {
     // Content script not present (browser page, PDF, tab open since install).
     // Fall back to the full app, carrying the selection and source along.
+    void log.debug('overlay send failed, falling back to app tab', err);
     const params = new URLSearchParams();
     if (selection) params.set('sel', selection);
     if (tab.url && /^https?:/.test(tab.url)) {
@@ -166,8 +191,9 @@ async function updateBadge(): Promise<void> {
     await action.setBadgeBackgroundColor({ color: '#e8a75d' });
     // Not available everywhere (Chrome 110+, Firefox); default is fine without it
     if (action.setBadgeTextColor) await action.setBadgeTextColor({ color: '#131519' });
-  } catch {
+  } catch (err) {
     // Badge is decoration; never let it break message handling
+    void log.debug('updateBadge failed', err);
   }
 }
 
@@ -175,8 +201,9 @@ async function updateBadge(): Promise<void> {
 async function pruneCardsQuietly(notes: Note[]): Promise<void> {
   try {
     await saveCards(pruneStates(await loadCards(), buildDeck(notes)));
-  } catch {
+  } catch (err) {
     // Orphaned states are inert and re-pruned on the next delete/import.
+    void log.debug('pruneCardsQuietly failed', err);
   }
 }
 
